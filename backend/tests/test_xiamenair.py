@@ -71,11 +71,13 @@ class ParserTests(unittest.TestCase):
     def test_wrong_flight_date_is_not_saved(self):
         with self.assertRaises(ResponseFormatError): parse_offers(FIXTURE, flight_date=date(2026,11,26))
 
-    def test_stopover_flight_legs_are_excluded(self):
+    def test_stopover_discount_flight_legs_are_preserved(self):
         payload = copy.deepcopy(FIXTURE)
         segment = payload['result']['odInfos'][0]['flightInfos'][0]['segmentIds'][0]
         payload['result']['refData']['segments'][segment]['flightLegs'] = [{}, {}]
-        self.assertEqual(len(parse_offers(payload)), 1)
+        rows = parse_offers(payload)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]['segments'][0]['flightLegs'], [{}, {}])
 
 
 class Clock:

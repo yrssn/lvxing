@@ -39,7 +39,7 @@ def limited_promotions(offer, disclosures):
         if d is None:
             raise ResponseFormatError("厦航优惠说明引用缺失，已停止采集")
         if d.get("type") == "Pricing" and (
-            d.get("disclosureCode") == "MTMF" or "限时" in d.get("title", "")
+            d.get("disclosureCode") == "MTMF" or any(word in d.get("title", "") for word in ("限时", "优惠", "特惠", "折扣"))
         ):
             result.append({"title": d.get("title", "限时优惠"), "code": d.get("disclosureCode"),
                            "description": " ".join(re.sub(r"<[^>]*>", "", v.get("text", ""))
@@ -66,9 +66,6 @@ def parse_offers(data, mf_only=True, flight_date=None):
                 raw_segments = [ref["segments"][sid] for sid in segment_ids]
                 if flight_date and raw_segments[0]["departure"]["aircraftScheduledDateTime"][:10] != str(flight_date):
                     raise ResponseFormatError("厦航返回日期与查询日期不一致，已停止采集")
-                # 单航段含多个 flightLegs 表示经停，不混入本模块的直飞/联程范围。
-                if any(len(s.get("flightLegs", [])) > 1 for s in raw_segments):
-                    continue
                 all_mf = all(s.get("operatingCarrier", {}).get("carrier", {}).get("code") == "MF"
                              for s in raw_segments)
                 if mf_only and not all_mf:

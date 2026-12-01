@@ -23,3 +23,6 @@ Thumbs.db
 
 # 日志
 *.log
+
+# Local npm cache
+.npm-cache/

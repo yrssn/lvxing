@@ -6,7 +6,7 @@ rem 隔离 Roaming 用户目录旧包污染（双保险，正常情况已不需�
 set PYTHONNOUSERSITE=1
 
 rem Python 环境路径（本机 conda 环境，可用环境变量 PYTHON_EXE 覆盖）
-if "%PYTHON_EXE%"=="" set "PYTHON_EXE=C:\Users\yrssn\.conda\envs\spider\python.exe"
+if "%PYTHON_EXE%"=="" set "PYTHON_EXE=C:\Users\yrssn\.conda\envs\auto-ziniao\python.exe"
 
 cd /d %~dp0backend
 

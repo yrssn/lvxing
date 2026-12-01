@@ -11,7 +11,7 @@ import httpx
 from models import AppSetting, XiamenOffer, XiamenQuery
 from xiamen_parser import ResponseFormatError, parse_offers
 
-URL = "https://csapi-2a.xiamenair.com/offer/api/v3/offer/shopping?preBusiness=0&type=I"
+URL = "https://csapi-2a.xiamenair.com/offer/api/v3/offer/shopping"
 DAILY_LIMIT = 200
 MAX_TASK_REQUESTS = 200
 MAX_DAYS = 30
@@ -52,15 +52,16 @@ def write_setting(key, value):
 def request_body(origin, destination, flight_date):
     return {
         "shoppingPreference": {
-            "pricingMode": "Money", "wantSoldOut": True,
+            "pricingMode": "Money", "wantSoldOut": True, "accountCodeSlogan": "",
             "connectionPreference": {"maxConnectionQuantity": -1},
-            "flightPreference": {"cabinCombineMode": "Cabin", "lowestFare": True,
-                                 "productPreferences": [{"productType": "Flight"}]},
+            "flightPreference": {"cabinCombineMode": "Cabin", "lowestFare": False,
+                                 "carrierPreferences": [{"carrierCode": "TKT_SHOPPING_CARRIERS_IN"}]},
         },
         "cabinClasses": ["Economy", "Business", "First"],
         "passengerCount": {"adult": 1, "child": 0, "infant": 0},
         "itineraries": [{"departureDate": str(flight_date), "origin": {"airport": {"code": origin}},
-                         "destination": {"airport": {"code": destination}}}],
+                         "destination": {"airport": {"code": destination}}, "segments": []}],
+        "verifyInfo": None, "passengers": [],
     }
 
 
@@ -72,7 +73,7 @@ def response_error(response, data):
     if response.status_code in (403, 429) or code == 956100 or any(k in tip for k in ("captcha", "验证", "频繁", "风控")):
         return "risk", "厦航返回限流或验证要求，本次采集已停止并进入冷却"
     if response.status_code != 200 or data.get("success") is not True or code != 0:
-        return "upstream", "厦航接口暂不可用或返回业务错误，本次采集已停止，15 分钟后再检查"
+        return "upstream", f"厦航接口错误（HTTP {response.status_code}，业务码 {str(code)[:40]}），本次采集已停止，15 分钟后再检查"
     return None
 
 
@@ -151,8 +152,8 @@ class RequestGate:
                 kind, message = error
                 self.fail(state, kind, message, response.headers.get("retry-after"))
                 raise CollectionStopped(message, kind)
-        except httpx.HTTPError:
-            message = "厦航网络请求失败，已停止；15 分钟冷却后再检查"
+        except httpx.HTTPError as exc:
+            message = f"厦航网络请求失败（{type(exc).__name__}），已停止；15 分钟冷却后再检查"
             self.fail(state, "network", message)
             raise CollectionStopped(message, "network") from None
         state["nextAllowed"] = self.clock() + self.uniform(lo, hi)
@@ -221,10 +222,12 @@ async def collect(origin, destination, flight_date, mf_only=True, task_id=None,
         session = read_setting(SESSION_KEY)
         if not session.get("cookie") or not session.get("uds"):
             raise CollectionStopped("请先配置厦航 Cookie 和 uds", "session")
-        headers = {"Accept": "application/json", "Origin": "https://cdn-mfemas.xiamenair.com",
-                   "Referer": "https://cdn-mfemas.xiamenair.com/", "av": "7.0.0", "channel": "M_WEBSITE",
-                   "device": "mini", "os": "ios", "plat": "M_WEBSITE", "Cookie": session["cookie"],
-                   "uds": session["uds"], "User-Agent": "Mozilla/5.0 (Linux; Android 16; Pixel 10) AppleWebKit/537.36 (KHTML, like Gecko) Edg/158.0.0.0 Mobile Safari/537.36"}
+        headers = {"Accept": "application/json, text/plain, */*", "Accept-Language": "zh-CN",
+                   "Origin": "https://www.xiamenair.com", "Referer": "https://www.xiamenair.com/",
+                   "channel": "PCWEB", "plat": "WEBSITE", "curLanguage": "zh",
+                   "device": session.get("device", "45a0c29c983707ed4849da86091a3103"),
+                   "Cookie": session["cookie"], "uds": session["uds"],
+                   "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"}
         async def operation():
             async with httpx.AsyncClient(timeout=45, follow_redirects=False) as client:
                 return await client.post(URL, headers=headers, json=request_body(origin, destination, flight_date))

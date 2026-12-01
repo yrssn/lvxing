@@ -102,9 +102,15 @@ async def query(body: QueryIn, user: User = Depends(auth.get_current_user)):
 
 @router.get("/offers")
 def offers(dpt: str = "", arr: str = "", flightNo: str = "", dateFrom: date | None = None,
-           dateTo: date | None = None, latest: bool = True, mfOnly: bool = True,
+           dateTo: date | None = None, capturedFrom: datetime | None = None, capturedTo: datetime | None = None, cabinType: str = "", latest: bool = True, mfOnly: bool = True,
            page: int = Query(1, ge=1), pageSize: int = Query(20, ge=1, le=100),
            user: User = Depends(auth.get_current_user)):
+    if dateFrom and dateTo and dateFrom > dateTo:
+        raise HTTPException(400, "开始日期不能晚于结束日期")
+    if capturedFrom and capturedTo and capturedFrom > capturedTo:
+        raise HTTPException(400, "采集开始时间不能晚于结束时间")
+    if cabinType not in ("", "Economy", "Business", "First", "Mixed"):
+        raise HTTPException(400, "舱等筛选无效")
     with SessionLocal() as db:
         q = db.query(XiamenOffer, XiamenQuery).join(XiamenQuery, XiamenOffer.query_id == XiamenQuery.id)
         if latest:
@@ -118,12 +124,25 @@ def offers(dpt: str = "", arr: str = "", flightNo: str = "", dateFrom: date | No
             q = q.filter(XiamenOffer.flight_date >= dateFrom)
         if dateTo:
             q = q.filter(XiamenOffer.flight_date <= dateTo)
+        if capturedFrom:
+            q = q.filter(XiamenOffer.created_at >= capturedFrom)
+        if capturedTo:
+            q = q.filter(XiamenOffer.created_at <= capturedTo)
         if flightNo.strip():
             q = q.filter(XiamenOffer.flight_numbers.contains(flightNo.strip().upper(), autoescape=True))
         if mfOnly:
             q = q.filter(XiamenOffer.all_mf == 1)
-        total = q.count()
-        rows = q.order_by(XiamenOffer.created_at.desc(), XiamenOffer.total_amount, XiamenOffer.id.desc()).offset((page-1)*pageSize).limit(pageSize).all()
+        q = q.order_by(XiamenOffer.created_at.desc(), XiamenOffer.total_amount, XiamenOffer.id.desc())
+        if cabinType:
+            # 整程全部航段属于同一舱等才归入该类；混合舱等单列。
+            rows = [(o, snap) for o, snap in q.all()
+                    if (len(set(o.payload.get("cabinTypes", []))) > 1 if cabinType == "Mixed"
+                        else set(o.payload.get("cabinTypes", [])) == {cabinType})]
+            total = len(rows)
+            rows = rows[(page-1)*pageSize:page*pageSize]
+        else:
+            total = q.count()
+            rows = q.offset((page-1)*pageSize).limit(pageSize).all()
         return {"success": True, "data": {"total": total, "items": [dict(
             o.payload, id=o.id, queryId=o.query_id, flightDate=str(o.flight_date), capturedAt=o.created_at.isoformat(),
             requestedRoute=[snap.dpt, snap.arr], source=snap.source, taskId=snap.task_id,
