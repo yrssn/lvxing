@@ -1,11 +1,14 @@
 <script setup>
-import { onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { apiXiamenOffers, apiXiamenQuery, apiXiamenRoutes, apiXiamenSettings } from '../api'
 import XiamenTasks from '../components/XiamenTasks.vue'
 import XiamenSettings from '../components/XiamenSettings.vue'
 
-const tab = ref('offers'), state = ref({}), routes = ref([])
+const route = useRoute()
+const tab = computed(() => route.meta.xiamenTab || 'offers')
+const state = ref({}), routes = ref([])
 const rows = ref([]), total = ref(0), loading = ref(false), querying = ref(false), queryMessage = ref('')
 const queryOpen = ref(false), selectedRoute = ref(null)
 function tomorrow() {
@@ -13,8 +16,8 @@ function tomorrow() {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(t)
 }
 const queryForm = reactive({ dpt: '', arr: '', flightDate: tomorrow(), mfOnly: true })
-const filter = reactive({ dpt: '', arr: '', flightNo: '', latest: true, mfOnly: true, page: 1, pageSize: 20 })
-const dates = ref([])
+const filter = reactive({ dpt: '', arr: '', flightNo: '', cabinType: '', latest: true, mfOnly: true, page: 1, pageSize: 20 })
+const dates = ref([]), capturedDates = ref([])
 const duration = (n) => n == null ? '—' : `${Math.floor(n / 60)}小时${n % 60 ? `${n % 60}分` : ''}`
 const clock = (v) => v?.aircraftScheduledDateTime?.replace('T', ' ') || '—'
 async function refreshState() {
@@ -27,7 +30,7 @@ async function load(reset = false) {
   if (reset) filter.page = 1
   loading.value = true
   try {
-    const data = (await apiXiamenOffers({ ...filter, dateFrom: dates.value?.[0], dateTo: dates.value?.[1] })).data
+    const data = (await apiXiamenOffers({ ...filter, dateFrom: dates.value?.[0], dateTo: dates.value?.[1], capturedFrom: capturedDates.value?.[0], capturedTo: capturedDates.value?.[1] })).data
     rows.value = data.items; total.value = data.total
   } catch (e) { ElMessage.error(e.message) }
   finally { loading.value = false }
@@ -72,17 +75,19 @@ onUnmounted(() => clearInterval(timer))
     </el-card>
 
     <el-card shadow="never">
-      <el-tabs v-model="tab">
-        <el-tab-pane label="优惠数据" name="offers">
+      <div>
+        <div v-if="tab === 'offers'">
           <div class="toolbar"><p class="hint">以下为采集时的单成人含税报价，并非实时库存。默认只看各航线日期最近一次成功查询中的优惠。</p><el-button type="primary" :disabled="!state.configured || state.blocked || !!state.cooldownUntil || state.busy || querying" @click="queryOpen=true; loadRoutes()">单次查询</el-button></div>
+          <el-radio-group v-model="filter.cabinType" @change="load(true)" style="margin-bottom:16px"><el-radio-button label="">全部舱等</el-radio-button><el-radio-button label="Economy">经济舱</el-radio-button><el-radio-button label="Business">商务舱</el-radio-button><el-radio-button label="First">头等舱</el-radio-button><el-radio-button label="Mixed">混合舱等</el-radio-button></el-radio-group>
           <div class="filters">
             <el-input v-model="filter.dpt" placeholder="查询出发三字码" maxlength="3" clearable style="width:150px" />
             <el-input v-model="filter.arr" placeholder="查询到达三字码" maxlength="3" clearable style="width:150px" />
             <el-input v-model="filter.flightNo" placeholder="航班号，如 MF803" clearable style="width:170px" />
             <el-date-picker v-model="dates" type="daterange" value-format="YYYY-MM-DD" start-placeholder="航班开始日期" end-placeholder="航班结束日期" style="width:270px" />
+            <el-date-picker v-model="capturedDates" type="datetimerange" value-format="YYYY-MM-DD HH:mm:ss" start-placeholder="采集开始时间" end-placeholder="采集结束时间" :default-time="[new Date(2000,0,1,0,0,0), new Date(2000,0,1,23,59,59)]" style="width:390px" clearable @change="load(true)" />
             <el-button @click="load(true)">筛选 / 刷新</el-button>
           </div>
-          <div class="filters"><el-checkbox v-model="filter.latest" @change="load(true)">仅显示最新快照</el-checkbox><el-checkbox v-model="filter.mfOnly" @change="load(true)">仅厦航 MF 实际承运</el-checkbox><span class="hint">刷新只读取本地数据，不会请求厦航。</span></div>
+          <div class="filters"><el-checkbox v-model="filter.latest" @change="load(true)">仅显示最新快照</el-checkbox><el-checkbox v-model="filter.mfOnly" @change="load(true)">仅厦航 MF 实际承运</el-checkbox><span class="hint">采集时间按北京时间筛选；勾选最新快照时，仅筛选最新快照。刷新只读取本地数据。</span></div>
           <el-table :data="rows" v-loading="loading" border stripe empty-text="暂无符合条件的限时优惠。可先单次查询，或在“采集任务”中设置航线及日期范围。">
             <el-table-column type="expand"><template #default="{ row }"><div class="expanded">
               <el-descriptions :column="3" border size="small"><el-descriptions-item label="票面价">{{ row.currency }} {{ row.baseAmount }}</el-descriptions-item><el-descriptions-item label="税费">{{ row.currency }} {{ row.taxAmount }}</el-descriptions-item><el-descriptions-item label="总行程时间">{{ duration(row.elapsedMinutes) }}</el-descriptions-item></el-descriptions>
@@ -98,18 +103,20 @@ onUnmounted(() => clearInterval(timer))
             </div></template></el-table-column>
             <el-table-column prop="flightDate" label="出发日期" width="110" />
             <el-table-column label="实际行程" min-width="170"><template #default="{ row }"><strong>{{ row.route.join(' → ') }}</strong><div class="hint">{{ row.segments.length > 1 ? '联程中转' : '单航段' }}</div></template></el-table-column>
+            <el-table-column label="起飞 / 到达（当地时间）" min-width="210"><template #default="{ row }"><div>{{ clock(row.segments[0]?.departure) }}</div><div>{{ clock(row.segments[row.segments.length-1]?.arrival) }}</div></template></el-table-column>
+            <el-table-column label="机场 / 航站楼" min-width="210"><template #default="{ row }"><div>{{ row.segments[0]?.departure.iataLocationName }} {{ row.segments[0]?.departure.terminalName }}</div><div>{{ row.segments[row.segments.length-1]?.arrival.iataLocationName }} {{ row.segments[row.segments.length-1]?.arrival.terminalName }}</div></template></el-table-column>
             <el-table-column prop="flightNo" label="航班组合" min-width="180" />
             <el-table-column label="每段舱位" width="140"><template #default="{ row }">{{ row.cabinCodes.join(' / ') }}<div class="hint">{{ row.cabinTypes.map(c => ({ Economy:'经济', Business:'商务', First:'头等' }[c] || c)).join(' / ') }}</div></template></el-table-column>
             <el-table-column label="整程含税价" width="145" fixed="right"><template #default="{ row }"><strong class="price">{{ row.currency }} {{ row.totalAmount }}</strong></template></el-table-column>
-            <el-table-column label="优惠" width="110"><template #default="{ row }"><el-tag type="warning">限时优惠</el-tag></template></el-table-column>
+            <el-table-column label="优惠" width="110"><template #default="{ row }"><el-tag v-for="(p,i) in row.promotions" :key="i" type="warning">{{ p.title }}</el-tag></template></el-table-column>
             <el-table-column label="实际承运" width="100"><template #default="{ row }">{{ row.allMf ? '全程厦航' : '含其他航司' }}</template></el-table-column>
             <el-table-column label="采集时间" width="165"><template #default="{ row }">{{ row.capturedAt.replace('T',' ') }}</template></el-table-column>
           </el-table>
           <el-pagination v-model:current-page="filter.page" :page-size="filter.pageSize" :total="total" layout="total, prev, pager, next" @current-change="load()" style="margin-top:18px" />
-        </el-tab-pane>
-        <el-tab-pane label="采集任务" name="tasks"><XiamenTasks v-if="tab === 'tasks'" :routes="routes" @refresh="refreshState" /><el-button link type="primary" @click="loadRoutes">刷新可用航线列表</el-button></el-tab-pane>
-        <el-tab-pane label="连接设置" name="settings"><XiamenSettings :state="state" @saved="refreshState" /></el-tab-pane>
-      </el-tabs>
+        </div>
+        <div v-if="tab === 'tasks'"><XiamenTasks v-if="tab === 'tasks'" :routes="routes" @refresh="refreshState" /><el-button link type="primary" @click="loadRoutes">刷新可用航线列表</el-button></div>
+        <div v-if="tab === 'settings'"><XiamenSettings :state="state" @saved="refreshState" /></div>
+      </div>
     </el-card>
 
     <el-dialog v-model="queryOpen" title="单次查询厦航优惠" width="570px" :close-on-click-modal="!querying" :show-close="!querying" :close-on-press-escape="!querying">

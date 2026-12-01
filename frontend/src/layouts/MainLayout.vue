@@ -16,7 +16,9 @@ const menus = computed(() => {
     { path: '/data', title: '航班数据', icon: 'DataLine' },
     { path: '/info', title: '航班信息', icon: 'Tickets' },
     { path: '/tasks', title: '定时任务', icon: 'Timer' },
-    { path: '/xiamenair', title: '厦航限时优惠', icon: 'Promotion' },
+    { path: '/xiamenair', title: '厦航优惠数据', icon: 'Promotion' },
+    { path: '/xiamenair/tasks', title: '厦航采集任务', icon: 'Timer' },
+    { path: '/xiamenair/settings', title: '厦航连接设置', icon: 'Setting' },
   ]
   if (isAdmin()) base.push({ path: '/users', title: '用户管理', icon: 'User' })
   base.push({ path: '/settings', title: '系统设置', icon: 'Setting' })
