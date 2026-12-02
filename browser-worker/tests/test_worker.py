@@ -3,7 +3,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, AsyncMock
+import asyncio
 
 spec = importlib.util.spec_from_file_location("worker", Path(__file__).parents[1] / "app.py")
 worker = importlib.util.module_from_spec(spec)
@@ -51,6 +52,40 @@ class WorkerTests(unittest.TestCase):
 
 
 class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_navigation_does_not_wait_for_unrelated_page_scripts(self):
+        page = SimpleNamespace(goto=AsyncMock())
+        await worker.submit(page, worker.Query(dpt="SHA", arr="MEL", flightDate="2026-12-04"))
+        self.assertEqual(page.goto.call_args.kwargs["wait_until"], "commit")
+
+    async def test_failed_allowed_request_reports_network_error_and_cleans_listeners(self):
+        fixture = WorkerTests()
+        fixture.setUp()
+        fixture.request.failure = "net::ERR_CONNECTION_RESET"
+        listeners = {}
+        guards = []
+        page = SimpleNamespace(close=AsyncMock())
+        ctx = SimpleNamespace(pages=[], new_page=AsyncMock(return_value=page),
+                              on=lambda name, cb: listeners.update({name: cb}),
+                              remove_listener=lambda name, cb: listeners.pop(name),
+                              unroute=AsyncMock())
+        async def register(pattern, guard):
+            guards.append(guard)
+        ctx.route = register
+        async def submit(page, query):
+            route = SimpleNamespace(request=fixture.request, continue_=AsyncMock(), abort=AsyncMock())
+            await guards[0](route)
+            # An aborted retry must not terminate the original query.
+            retry = SimpleNamespace(**vars(fixture.request))
+            listeners["requestfailed"](retry)
+            listeners["requestfailed"](fixture.request)
+        with patch.object(worker, "context", ctx), patch.object(worker, "maintenance", False), \
+             patch.object(worker, "lock", asyncio.Lock()), patch.object(worker, "submit", submit):
+            result = await worker.query(fixture.query)
+            self.assertIn("ERR_CONNECTION_RESET", result["message"])
+            self.assertTrue(worker.maintenance)
+            self.assertEqual(listeners, {})
+            ctx.unroute.assert_awaited_once()
+
     async def test_maintenance_prevents_any_query(self):
         with patch.object(worker, "maintenance", True), patch.object(worker, "context", None):
             result = await worker.query(worker.Query(dpt="SHA", arr="MEL", flightDate="2026-12-04"))

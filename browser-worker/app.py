@@ -107,7 +107,9 @@ def booking_url(query):
 
 
 async def submit(page, query):
-    await page.goto(booking_url(query), wait_until="domcontentloaded", timeout=45000)
+    # The shopping response is our completion signal. An unrelated page script
+    # may delay DOMContentLoaded even after the quote has already arrived.
+    await page.goto(booking_url(query), wait_until="commit", timeout=45000)
 
 
 @app.post("/query")
@@ -126,14 +128,27 @@ async def query(body: Query):
         future = asyncio.get_running_loop().create_future()
         readers = set()
         sent = False
+        sent_request = None
+        rejected = 0
 
         async def guard(route):
-            nonlocal sent
+            nonlocal sent, sent_request, rejected
             if matches_request(route.request, body) and not sent:
                 sent = True
+                sent_request = route.request
                 await route.continue_()
             else:
+                rejected += 1
                 await route.abort()  # Prevent page auto-retries or unrelated shopping requests.
+
+        def failed(request):
+            # Ignore our deliberate aborts, including the page's automatic retry.
+            if request is sent_request and not future.done():
+                failure = request.failure or "unknown"
+                code = re.search(r"net::ERR_[A-Z_]+", failure)
+                reason = code.group(0) if code else "网络请求失败"
+                future.set_result({"error": "browser", "message":
+                                   f"官网查询请求已发出但失败（{reason}），请检查服务器到官网的网络"})
 
         async def read(response):
             if not matches_request(response.request, body) or future.done():
@@ -158,11 +173,16 @@ async def query(body: Query):
         before = set(context.pages)
         page = await context.new_page()
         context.on("response", received)
+        context.on("requestfailed", failed)
         await context.route(pattern, guard)
         try:
             async with asyncio.timeout(100):
                 await submit(page, body)
                 result = await future
+            if result.get("error"):
+                maintenance = True
+                last_error = result["message"]
+                return result
             if result["status"] != 200 or result["data"].get("success") is not True:
                 maintenance = True
                 last_error = "官网返回错误，请进入远程浏览器检查登录或验证要求"
@@ -174,7 +194,12 @@ async def query(body: Query):
             return result
         except TimeoutError:
             maintenance = True
-            last_error = "未收到匹配的查询响应：请检查远程浏览器中的登录、验证码或页面变化"
+            if sent:
+                last_error = "官网查询请求已发出，但在时限内未完成响应，请检查服务器网络和资源占用"
+            elif rejected:
+                last_error = "官网发出了查询，但参数与任务不匹配，已拦截；请检查航线、日期或页面参数变化"
+            else:
+                last_error = "页面未在时限内发出查询请求，请检查网页加载、登录、验证码和服务器资源占用"
             return {"error": "browser", "message": last_error}
         except asyncio.CancelledError:
             maintenance = True
@@ -186,6 +211,7 @@ async def query(body: Query):
             return {"error": "browser", "message": last_error}
         finally:
             context.remove_listener("response", received)
+            context.remove_listener("requestfailed", failed)
             await context.unroute(pattern, guard)
             for job in list(readers):
                 job.cancel()
