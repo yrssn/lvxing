@@ -26,6 +26,12 @@ FIXTURE = json.loads((Path(__file__).parent / "fixtures/xiamen_shopping.json").r
 
 
 class ParserTests(unittest.TestCase):
+    def test_schema_failure_identifies_missing_field_without_payload(self):
+        with self.assertRaisesRegex(ResponseFormatError, r"result.offers.*缺少字段 offers"):
+            parse_offers({'success': True, 'code': 0, 'result': {'odInfos': [], 'private': 'secret'}})
+        with self.assertRaisesRegex(ResponseFormatError, r"result.odInfos.*TypeError"):
+            parse_offers({'success': True, 'code': 0, 'result': None})
+
     def test_real_prices_promotions_timezone_and_brand_dedup(self):
         rows = parse_offers(FIXTURE)
         self.assertEqual(len(rows), 2)

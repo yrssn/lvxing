@@ -50,19 +50,26 @@ def limited_promotions(offer, disclosures):
 def parse_offers(data, mf_only=True, flight_date=None):
     if data.get("success") is not True or data.get("code") != 0:
         raise ResponseFormatError("厦航查询未成功")
+    stage = "result 查询结果"
     try:
         result = data["result"]
+        stage = "result.odInfos 行程列表"
         od_infos = result["odInfos"]
+        stage = "result.offers 报价索引"
         offers = result["offers"]
+        stage = "result.refData 参考数据"
         ref = result["refData"]
         if not isinstance(od_infos, list) or not isinstance(offers, dict):
             raise ResponseFormatError("厦航响应结构变化，已停止采集")
         rows, seen = [], set()
         for od in od_infos:
+            stage = "odInfos.flightInfos 航班列表"
             for flight in od["flightInfos"]:
+                stage = "flightInfos.segmentIds 航段引用"
                 segment_ids = flight["segmentIds"]
                 if not segment_ids:
                     raise ResponseFormatError("厦航返回空航段，已停止采集")
+                stage = "refData.segments 航段数据及承运信息"
                 raw_segments = [ref["segments"][sid] for sid in segment_ids]
                 if flight_date and raw_segments[0]["departure"]["aircraftScheduledDateTime"][:10] != str(flight_date):
                     raise ResponseFormatError("厦航返回日期与查询日期不一致，已停止采集")
@@ -72,6 +79,7 @@ def parse_offers(data, mf_only=True, flight_date=None):
                     continue
                 segments = []
                 for s in raw_segments:
+                    stage = "segments 航班号及起降机场"
                     marketing, operating = s["marketingCarrier"], s.get("operatingCarrier", {})
                     segments.append({
                         "flightNo": marketing["carrier"]["code"] + marketing["flightNumber"],
@@ -82,20 +90,25 @@ def parse_offers(data, mf_only=True, flight_date=None):
                         "flightLegs": s.get("flightLegs", []),
                     })
                 # 单成人查询，仅用 ADT1，避免 ADT_BRAND 对同一报价的重复展示。
+                stage = "flightInfos.paxCabins.ADT1 单成人舱位"
                 for cabin in flight["paxCabins"]["ADT1"]:
+                    stage = "offers 优惠报价引用"
                     offer = offers[cabin["offerId"]]
                     promotions = limited_promotions(offer, ref.get("disclosures", {}))
                     if not promotions:
                         continue
                     if cabin.get("seatRemains") in (0, "0"):
                         continue
+                    stage = "refData.paxJourneys 旅程引用"
                     journey = ref["paxJourneys"][cabin["paxJourneyId"]]
                     if journey["segmentIds"] != segment_ids:
                         raise ResponseFormatError("厦航报价与航段关联变化，已停止采集")
                     services = journey.get("transferServices", {})
+                    stage = "cabin 价格及税费"
                     total, base = money(cabin["totalAmount"]), money(cabin["baseAmount"])
                     if Decimal(base) > Decimal(total):
                         raise ResponseFormatError("厦航票价税费不一致，已停止采集")
+                    stage = "报价明细、服务及起降时间"
                     row = {
                         "dpt": raw_segments[0]["departure"]["iataLocationCode"],
                         "arr": raw_segments[-1]["arrival"]["iataLocationCode"],
@@ -119,7 +132,14 @@ def parse_offers(data, mf_only=True, flight_date=None):
                         seen.add(key)
                         rows.append(row)
         return rows
-    except (KeyError, TypeError, IndexError, ValueError) as e:
+    except (KeyError, TypeError, IndexError, ValueError, AttributeError) as e:
         if isinstance(e, ResponseFormatError):
             raise
-        raise ResponseFormatError("厦航响应字段变化，已停止采集，请检查适配") from e
+        # Only schema names are exposed; never include raw values or responses.
+        fields = {"result", "odInfos", "offers", "refData", "flightInfos", "segmentIds", "segments",
+                  "departure", "arrival", "aircraftScheduledDateTime", "timeZone", "offset",
+                  "marketingCarrier", "carrier", "code", "flightNumber", "paxCabins", "ADT1",
+                  "offerId", "paxJourneys", "paxJourneyId", "totalAmount", "baseAmount", "currency",
+                  "iataLocationCode"}
+        detail = f"缺少字段 {e.args[0]}" if isinstance(e, KeyError) and e.args[0] in fields else type(e).__name__
+        raise ResponseFormatError(f"厦航响应解析失败：{stage}（{detail}）；已停止采集，请检查适配") from e
