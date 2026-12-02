@@ -1,0 +1,66 @@
+import importlib.util
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import parse_qs, urlparse
+import unittest
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location("worker", Path(__file__).parents[1] / "app.py")
+worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(worker)
+
+
+class WorkerTests(unittest.TestCase):
+    def setUp(self):
+        self.query = worker.Query(dpt="SHA", arr="MEL", flightDate="2026-12-04")
+        self.body = {"itineraries": [{"departureDate": "2026-12-04", "origin": {"airport": {"code": "SHA"}},
+                                     "destination": {"airport": {"code": "MEL"}}}],
+                     "passengerCount": {"adult": 1, "child": 0, "infant": 0},
+                     "shoppingPreference": {"pricingMode": "Money"}}
+        self.request = SimpleNamespace(url="https://csapi-2a.xiamenair.com/offer/api/v3/offer/shopping",
+                                       method="POST", post_data_json=self.body)
+
+    def test_matching_response_requires_route_date_passengers_and_cash(self):
+        self.assertTrue(worker.matches_request(self.request, self.query))
+        for key, value in (("departureDate", "2026-12-05"), ("destination", {"airport": {"code": "NRT"}})):
+            with patch.dict(self.body["itineraries"][0], {key: value}):
+                self.assertFalse(worker.matches_request(self.request, self.query))
+        with patch.dict(self.body["passengerCount"], {"child": 1}):
+            self.assertFalse(worker.matches_request(self.request, self.query))
+        self.body["shoppingPreference"]["pricingMode"] = "Points"
+        self.assertFalse(worker.matches_request(self.request, self.query))
+
+    def test_wrong_host_is_rejected(self):
+        self.request.url = "https://example.com/offer/api/v3/offer/shopping"
+        self.assertFalse(worker.matches_request(self.request, self.query))
+
+    def test_booking_url_has_single_adult_and_exact_requested_date(self):
+        url = urlparse(worker.booking_url(self.query))
+        qs = parse_qs(url.query)
+        self.assertEqual(url.hostname, "www.xiamenair.com")
+        self.assertEqual(qs["orgDateArr[0]"], ["2026-12-04"])
+        self.assertEqual(qs["orgCodeArr[0]"], ["SHA"])
+        self.assertEqual(qs["dstCodeArr[0]"], ["MEL"])
+        self.assertEqual(qs["adtNum"], ["1"])
+
+    def test_auth_requires_configured_matching_secret(self):
+        with patch.dict(worker.os.environ, {"BROWSER_WORKER_TOKEN": "test-secret"}):
+            worker.authorized("Bearer test-secret")
+            with self.assertRaises(worker.HTTPException):
+                worker.authorized("Bearer wrong")
+
+
+class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_maintenance_prevents_any_query(self):
+        with patch.object(worker, "maintenance", True), patch.object(worker, "context", None):
+            result = await worker.query(worker.Query(dpt="SHA", arr="MEL", flightDate="2026-12-04"))
+            self.assertEqual(result["error"], "maintenance")
+
+    async def test_busy_worker_cannot_be_taken_over(self):
+        import asyncio
+        lock = asyncio.Lock()
+        await lock.acquire()
+        with patch.object(worker, "lock", lock):
+            with self.assertRaises(worker.HTTPException):
+                await worker.mode(worker.Mode(maintenance=True))
+        lock.release()

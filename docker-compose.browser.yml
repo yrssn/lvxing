@@ -1,0 +1,32 @@
+# Overlay: docker compose -f docker-compose.prod.yml -f docker-compose.browser.yml up -d --build
+services:
+  backend:
+    environment:
+      XIAMEN_COLLECTOR: browser
+      BROWSER_WORKER_URL: http://browser:8090
+      BROWSER_WORKER_TOKEN: ${BROWSER_WORKER_TOKEN:?Set BROWSER_WORKER_TOKEN in .env}
+    depends_on:
+      browser:
+        condition: service_healthy
+  browser:
+    build: ./browser-worker
+    init: true
+    shm_size: 1gb
+    environment:
+      BROWSER_WORKER_TOKEN: ${BROWSER_WORKER_TOKEN:?Set BROWSER_WORKER_TOKEN in .env}
+      BROWSER_VNC_PASSWORD: ${BROWSER_VNC_PASSWORD:?Set 8-character BROWSER_VNC_PASSWORD in .env}
+      TZ: Asia/Shanghai
+    ports:
+      - "127.0.0.1:6080:6080"
+    volumes:
+      - xiamen_browser_profile:/data
+    restart: unless-stopped
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,urllib.request; r=urllib.request.Request('http://127.0.0.1:8090/status',headers={'Authorization':'Bearer '+os.environ['BROWSER_WORKER_TOKEN']}); urllib.request.urlopen(r,timeout=5)"]
+      interval: 10s
+      timeout: 6s
+      retries: 12
+      start_period: 60s
+volumes:
+  xiamen_browser_profile:
