@@ -119,8 +119,6 @@ async def run_task(task_id, trigger):
                     task = db.get(XiamenTask, task_id)
                     task.enabled = 0
                     db.commit()
-            if total > xiamenair.MAX_TASK_REQUESTS:
-                raise xiamenair.CollectionStopped("本次任务超过 200 次查询上限，请缩小日期或航线范围", "configuration")
             for flight_date in dates:
                 for route in routes:
                     if stop_requested(task_id):

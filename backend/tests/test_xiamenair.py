@@ -102,12 +102,13 @@ class GateTests(unittest.IsolatedAsyncioTestCase):
     async def test_batch_pause(self):
         for _ in range(11): await self.gate.send(self.ok)
         self.assertGreaterEqual(self.sent[10]-self.sent[9],180)
-    async def test_daily_cap_survives_new_gate(self):
+    async def test_more_than_200_requests_allowed_and_count_survives_new_gate(self):
         self.state = {'day':service.datetime.fromtimestamp(self.clock.now, service.CN_TZ).date().isoformat(),'count':200}
         restored = service.RequestGate(load=lambda: copy.deepcopy(self.state), save=self.save,
             clock=lambda: self.clock.now, sleep=self.clock.sleep, uniform=lambda a,b:a)
-        with self.assertRaises(service.CollectionStopped) as cm: await restored.send(self.ok)
-        self.assertEqual(cm.exception.kind,'quota'); self.assertEqual(self.sent,[])
+        await restored.send(self.ok)
+        self.assertEqual(self.state['count'],201)
+        self.assertEqual(len(self.sent),1)
     async def test_day_rollover_keeps_active_cooldown(self):
         self.state={'day':'2000-01-01','count':200,'cooldownUntil':self.clock.now+3600,'reason':'cooldown'}
         self.assertEqual(self.gate.state()['count'],0)
@@ -138,6 +139,43 @@ class GateTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DatabaseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_export_all_filtered_rows_not_current_page_and_csv_escaping(self):
+        import csv
+        import io
+        with self.sessions() as s:
+            q = XiamenQuery(dpt='SHA', arr='MEL', flight_date=date(2026,11,25), source='manual')
+            s.add(q); s.flush()
+            for cabin in ['Economy', 'Economy', 'Business']:
+                s.add(XiamenOffer(query_id=q.id, flight_date=q.flight_date, dpt='SHA', arr='MEL',
+                    flight_numbers='MF803', total_amount=1883, currency='CNY', all_mf=1,
+                    payload={'flightNo': '=TEST()', 'cabinTypes': [cabin], 'totalAmount': '1883.00',
+                             'promotions': [{'title': '限时优惠', 'description': '含逗号,及换行\n说明'}]}))
+            s.commit()
+        filters = '?cabinType=Economy&pageSize=1&page=2'
+        self.assertEqual(len(self.client.get('/api/xiamenair/offers'+filters).json()['data']['items']), 1)
+        response = self.client.get('/api/xiamenair/offers'+filters+'&exportCsv=true')
+        self.assertEqual(response.status_code, 200)
+        data = response.json()['data']
+        self.assertEqual(data['total'], 2)
+        self.assertTrue(data['csv'].startswith('\ufeff'))
+        rows = list(csv.reader(io.StringIO(data['csv'].lstrip('\ufeff'))))
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[1][3], "'=TEST()")
+        self.assertIn('含逗号,及换行\n说明', rows[1][12])
+        empty = self.client.get('/api/xiamenair/offers?exportCsv=true&arr=NRT').json()['data']
+        self.assertEqual(empty['total'], 0)
+
+    async def test_routes_include_chinese_metadata_from_duplicate_route(self):
+        with self.sessions() as s:
+            s.add(QueryParam(dpt='XMN', arr='LHR', name='XMN-LHR', remark=''))
+            s.add(QueryParam(dpt='XMN', arr='LHR', name='厦门至伦敦', remark='希思罗机场'))
+            s.commit()
+        rows = self.client.get('/api/xiamenair/routes').json()['data']
+        match = [r for r in rows if r['dpt']=='XMN' and r['arr']=='LHR']
+        self.assertEqual(len(match), 1)
+        self.assertIn('伦敦', match[0]['name'])
+        self.assertIn('希思罗', match[0]['remark'])
+
     def setUp(self):
         self.engine=create_engine('sqlite://',connect_args={'check_same_thread':False},poolclass=StaticPool)
         Base.metadata.create_all(self.engine)
@@ -164,7 +202,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             t=XiamenTask(**values);s.add(t);s.commit();return t.id
     async def test_routes_only_codes_and_deduplicated(self):
         result=self.client.get('/api/xiamenair/routes').json()['data']
-        self.assertEqual(result,[{'id':1,'dpt':'SHA','arr':'MEL'}])
+        self.assertEqual(result,[{'id':1,'dpt':'SHA','arr':'MEL','name':'','remark':''}])
     async def test_task_validation_and_isolation(self):
         body={'name':'sample','routeIds':[1,2],'daysCount':7}
         r=self.client.post('/api/xiamenair/tasks',json=body)
@@ -217,12 +255,16 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(service,'gate',fake_gate):await service.save_session('new-cookie','new-uds')
         restored=fake_gate.state();self.assertEqual(restored['count'],100);self.assertFalse(restored['blocked'])
         self.assertGreater(restored['cooldownUntil'],service.time.time())
-    async def test_tasks_over_request_budget_rejected(self):
+    async def test_tasks_over_200_requests_accepted(self):
         with self.sessions() as s:
             for i in range(10,18):s.add(QueryParam(id=i,dpt='SHA',arr='AA'+chr(65+i-10)))
             s.commit()
-        r=self.client.post('/api/xiamenair/tasks',json={'name':'too large','routeIds':list(range(10,18)),'daysCount':30})
-        self.assertEqual(r.status_code,400)
+        r=self.client.post('/api/xiamenair/tasks',json={'name':'large task','routeIds':list(range(10,18)),'daysCount':30})
+        self.assertEqual(r.status_code,200,r.text)
+        tid = r.json()['data']['id']
+        fake = AsyncMock(return_value={'queryId':1,'rowCount':0,'cached':False,'message':'ok'})
+        with patch.object(service,'collect',fake): await scheduler.run_task(tid,'manual')
+        self.assertEqual(fake.await_count,240)
     async def test_task_progress_only_origin_destination_and_dates(self):
         tid=self.task()
         fake=AsyncMock(return_value={'queryId':1,'rowCount':2,'cached':False,'message':'ok'})

@@ -1,5 +1,7 @@
 """厦航独立模块 API。仅航线三字码从原航线库导入。"""
 import re
+import csv
+import io
 from datetime import date, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -43,7 +45,7 @@ class QueryIn(BaseModel):
 
 class TaskIn(BaseModel):
     name: str = Field(min_length=1, max_length=100)
-    routeIds: list[int] = Field(min_length=1, max_length=200)
+    routeIds: list[int] = Field(min_length=1)
     windowMode: str = "rolling"
     daysAhead: int = Field(default=1, ge=0, le=90)
     daysCount: int = Field(default=7, ge=1, le=30)
@@ -78,12 +80,20 @@ async def put_settings(body: SessionIn, user: User = Depends(auth.require_admin)
 def routes(user: User = Depends(auth.get_current_user)):
     with SessionLocal() as db:
         rows = db.query(QueryParam).filter(QueryParam.enabled == 1).order_by(QueryParam.id).all()
-        seen, result = set(), []
+        seen, result = {}, []
         for p in rows:
             dpt, arr = p.dpt.strip().upper(), p.arr.strip().upper()
-            if re.fullmatch(r"[A-Z]{3}", dpt) and re.fullmatch(r"[A-Z]{3}", arr) and dpt != arr and (dpt, arr) not in seen:
-                seen.add((dpt, arr))
-                result.append({"id": p.id, "dpt": dpt, "arr": arr})
+            if re.fullmatch(r"[A-Z]{3}", dpt) and re.fullmatch(r"[A-Z]{3}", arr) and dpt != arr:
+                if (dpt, arr) in seen:
+                    item = seen[dpt, arr]
+                    for field in ("name", "remark"):
+                        value = getattr(p, field) or ""
+                        if value and value not in item[field]:
+                            item[field] = "；".join(filter(None, [item[field], value]))
+                else:
+                    item = {"id": p.id, "dpt": dpt, "arr": arr, "name": p.name or "", "remark": p.remark or ""}
+                    seen[dpt, arr] = item
+                    result.append(item)
         return {"success": True, "data": result}
 
 
@@ -104,7 +114,7 @@ async def query(body: QueryIn, user: User = Depends(auth.get_current_user)):
 def offers(dpt: str = "", arr: str = "", flightNo: str = "", dateFrom: date | None = None,
            dateTo: date | None = None, capturedFrom: datetime | None = None, capturedTo: datetime | None = None, cabinType: str = "", latest: bool = True, mfOnly: bool = True,
            page: int = Query(1, ge=1), pageSize: int = Query(20, ge=1, le=100),
-           user: User = Depends(auth.get_current_user)):
+           exportCsv: bool = False, user: User = Depends(auth.get_current_user)):
     if dateFrom and dateTo and dateFrom > dateTo:
         raise HTTPException(400, "开始日期不能晚于结束日期")
     if capturedFrom and capturedTo and capturedFrom > capturedTo:
@@ -139,14 +149,47 @@ def offers(dpt: str = "", arr: str = "", flightNo: str = "", dateFrom: date | No
                     if (len(set(o.payload.get("cabinTypes", []))) > 1 if cabinType == "Mixed"
                         else set(o.payload.get("cabinTypes", [])) == {cabinType})]
             total = len(rows)
-            rows = rows[(page-1)*pageSize:page*pageSize]
+            if not exportCsv:
+                rows = rows[(page-1)*pageSize:page*pageSize]
         else:
             total = q.count()
-            rows = q.offset((page-1)*pageSize).limit(pageSize).all()
+            if exportCsv and total > 50000:
+                raise HTTPException(400, "导出最多 50000 条，请缩小日期或航线范围")
+            rows = q.all() if exportCsv else q.offset((page-1)*pageSize).limit(pageSize).all()
+        if exportCsv:
+            if total > 50000:
+                raise HTTPException(400, "导出最多 50000 条，请缩小日期或航线范围")
+            return {"success": True, "data": {"csv": export_offers(rows), "total": total,
+                    "filename": "xiamen-offers-" + service.now_cn().strftime("%Y%m%d-%H%M%S") + ".csv"}}
         return {"success": True, "data": {"total": total, "items": [dict(
             o.payload, id=o.id, queryId=o.query_id, flightDate=str(o.flight_date), capturedAt=o.created_at.isoformat(),
             requestedRoute=[snap.dpt, snap.arr], source=snap.source, taskId=snap.task_id,
         ) for o, snap in rows]}}
+
+
+def export_offers(rows):
+    output = io.StringIO(newline="")
+    output.write("\ufeff")  # Excel recognises UTF-8 Chinese column names.
+    writer = csv.writer(output)
+    writer.writerow(["出发日期", "查询航线", "实际行程", "航班组合", "舱等", "每段舱位", "币种",
+                     "整程含税价", "票面价", "税费", "起飞时间（当地）", "到达时间（当地）",
+                     "优惠说明", "实际承运", "采集时间（北京时间）", "快照编号"])
+    cabins = {"Economy": "经济舱", "Business": "商务舱", "First": "头等舱"}
+    for offer, snap in rows:
+        p = offer.payload
+        segments = p.get("segments", [])
+        departure = segments[0].get("departure", {}) if segments else {}
+        arrival = segments[-1].get("arrival", {}) if segments else {}
+        values = [str(offer.flight_date), f"{snap.dpt}-{snap.arr}", " → ".join(p.get("route", [])),
+                  p.get("flightNo", ""), " / ".join(cabins.get(c, c) for c in p.get("cabinTypes", [])),
+                  " / ".join(p.get("cabinCodes", [])), p.get("currency", ""), p.get("totalAmount", ""),
+                  p.get("baseAmount", ""), p.get("taxAmount", ""), departure.get("aircraftScheduledDateTime", ""),
+                  arrival.get("aircraftScheduledDateTime", ""),
+                  "；".join(f"{x.get('title', '')}：{x.get('description', '')}" for x in p.get("promotions", [])),
+                  "全程厦航" if offer.all_mf else "含其他航司", offer.created_at.isoformat(sep=" "), offer.query_id]
+        # Quote CSV normally and neutralise spreadsheet formula interpretation.
+        writer.writerow(["'" + v if isinstance(v, str) and v.lstrip().startswith(("=", "+", "-", "@")) else v for v in values])
+    return output.getvalue()
 
 
 def serialize_task(t):
@@ -195,8 +238,6 @@ def apply_task(db, task, body):
         if (dpt, arr) not in seen:
             seen.add((dpt, arr))
             selected.append({"id": pid, "dpt": dpt, "arr": arr})
-    if len(selected) * days > service.MAX_TASK_REQUESTS:
-        raise HTTPException(400, "航线数 × 天数不能超过 200；请缩小范围。所有任务共用每天 200 次配额")
     task.name, task.routes = body.name.strip(), selected
     task.window_mode, task.days_ahead, task.days_count = body.windowMode, body.daysAhead, body.daysCount
     task.fixed_date_from = body.fixedDateFrom if body.windowMode == "fixed" else None

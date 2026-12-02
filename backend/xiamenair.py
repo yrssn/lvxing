@@ -13,8 +13,6 @@ from models import AppSetting, XiamenOffer, XiamenQuery
 from xiamen_parser import ResponseFormatError, parse_offers
 
 URL = "https://csapi-2a.xiamenair.com/offer/api/v3/offer/shopping"
-DAILY_LIMIT = 200
-MAX_TASK_REQUESTS = 200
 MAX_DAYS = 30
 MIN_DELAY = 30
 SESSION_KEY = "xiamenair_session"
@@ -110,8 +108,6 @@ class RequestGate:
             raise CollectionStopped(state.get("reason", "请更新厦航会话"), "session")
         if state.get("cooldownUntil", 0) > self.clock():
             raise CollectionStopped(state.get("reason", "厦航采集冷却中"), "cooldown")
-        if state.get("count", 0) >= DAILY_LIMIT:
-            raise CollectionStopped("厦航今日请求已达 200 次，今天不再发送请求", "quota")
 
     async def wait(self, until, stopped=None, progress=None):
         if progress:
@@ -182,7 +178,7 @@ def public_settings():
     return {
         "configured": browser_client.enabled() or bool(session.get("cookie") and session.get("uds")),
         "collector": "browser" if browser_client.enabled() else "http",
-        "updatedAt": session.get("updatedAt", ""), "dailyLimit": DAILY_LIMIT,
+        "updatedAt": session.get("updatedAt", ""), "dailyLimit": None,
         "todayCount": state.get("count", 0), "blocked": bool(state.get("blocked")),
         "reason": state.get("reason", ""), "busy": gate.lock.locked(),
         "cooldownUntil": datetime.fromtimestamp(state["cooldownUntil"], CN_TZ).isoformat() if state.get("cooldownUntil", 0) > time.time() else "",
@@ -199,7 +195,7 @@ async def save_session(cookie, uds):
         state["blocked"] = False
         if state.get("cooldownUntil", 0) <= time.time():
             state["reason"] = ""
-        gate.save(state)  # 更新会话不清空当天配额或风控冷却
+        gate.save(state)  # 更新会话不清空当天计数或风控冷却
 
 
 def query_result(query, rows, cached=False):

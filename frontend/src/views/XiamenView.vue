@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { apiXiamenOffers, apiXiamenQuery, apiXiamenRoutes, apiXiamenSettings } from '../api'
+import RouteSelect from '../components/RouteSelect.vue'
 import XiamenTasks from '../components/XiamenTasks.vue'
 import XiamenSettings from '../components/XiamenSettings.vue'
 
@@ -17,6 +18,7 @@ function tomorrow() {
 }
 const queryForm = reactive({ dpt: '', arr: '', flightDate: tomorrow(), mfOnly: true })
 const filter = reactive({ dpt: '', arr: '', flightNo: '', cabinType: '', latest: true, mfOnly: true, page: 1, pageSize: 20 })
+const exporting = ref(false)
 const dates = ref([]), capturedDates = ref([])
 const duration = (n) => n == null ? '—' : `${Math.floor(n / 60)}小时${n % 60 ? `${n % 60}分` : ''}`
 const clock = (v) => v?.aircraftScheduledDateTime?.replace('T', ' ') || '—'
@@ -26,11 +28,26 @@ async function refreshState() {
 async function loadRoutes() {
   try { routes.value = (await apiXiamenRoutes()).data } catch (e) { ElMessage.error(e.message) }
 }
+function offerFilters() {
+  return { ...filter, dateFrom: dates.value?.[0], dateTo: dates.value?.[1], capturedFrom: capturedDates.value?.[0], capturedTo: capturedDates.value?.[1] }
+}
+async function exportData() {
+  exporting.value = true
+  try {
+    const { data } = await apiXiamenOffers({ ...offerFilters(), exportCsv: true })
+    const url = URL.createObjectURL(new Blob([data.csv], { type: 'text/csv;charset=utf-8' }))
+    const link = document.createElement('a')
+    link.href = url; link.download = data.filename; document.body.appendChild(link); link.click(); link.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+    ElMessage.success(`已导出 ${data.total} 条优惠数据`)
+  } catch (e) { ElMessage.error(e.message) }
+  finally { exporting.value = false }
+}
 async function load(reset = false) {
   if (reset) filter.page = 1
   loading.value = true
   try {
-    const data = (await apiXiamenOffers({ ...filter, dateFrom: dates.value?.[0], dateTo: dates.value?.[1], capturedFrom: capturedDates.value?.[0], capturedTo: capturedDates.value?.[1] })).data
+    const data = (await apiXiamenOffers(offerFilters())).data
     rows.value = data.items; total.value = data.total
   } catch (e) { ElMessage.error(e.message) }
   finally { loading.value = false }
@@ -64,7 +81,7 @@ onUnmounted(() => clearInterval(timer))
 <template>
   <div class="page xiamen-page">
     <el-card shadow="never" class="intro">
-      <div class="heading"><div><h2>厦航限时优惠</h2><p>整程优惠 · 直飞与联程 · 独立采集</p></div><div class="quota"><strong>{{ state.todayCount || 0 }} <small>/ {{ state.dailyLimit || 200 }}</small></strong><span>今日请求 · 北京时间</span></div></div>
+      <div class="heading"><div><h2>厦航限时优惠</h2><p>整程优惠 · 直飞与联程 · 独立采集</p></div><div class="quota"><strong>{{ state.todayCount || 0 }}</strong><span>今日请求 · 北京时间</span></div></div>
       <div class="status-line">
         <el-tag :type="state.configured && !state.blocked ? 'success' : 'warning'">{{ state.blocked ? '会话待更新' : state.configured ? (state.collector === 'browser' ? '浏览器模式' : '会话已配置') : '会话未配置' }}</el-tag>
         <el-tag v-if="state.cooldownUntil" type="danger">冷却至 {{ state.cooldownUntil.slice(0,19).replace('T',' ') }}</el-tag>
@@ -86,6 +103,7 @@ onUnmounted(() => clearInterval(timer))
             <el-date-picker v-model="dates" type="daterange" value-format="YYYY-MM-DD" start-placeholder="航班开始日期" end-placeholder="航班结束日期" style="width:270px" />
             <el-date-picker v-model="capturedDates" type="datetimerange" value-format="YYYY-MM-DD HH:mm:ss" start-placeholder="采集开始时间" end-placeholder="采集结束时间" :default-time="[new Date(2000,0,1,0,0,0), new Date(2000,0,1,23,59,59)]" style="width:390px" clearable @change="load(true)" />
             <el-button @click="load(true)">筛选 / 刷新</el-button>
+            <el-button type="success" :loading="exporting" @click="exportData">导出筛选结果 CSV</el-button>
           </div>
           <div class="filters"><el-checkbox v-model="filter.latest" @change="load(true)">仅显示最新快照</el-checkbox><el-checkbox v-model="filter.mfOnly" @change="load(true)">仅厦航 MF 实际承运</el-checkbox><span class="hint">采集时间按北京时间筛选；勾选最新快照时，仅筛选最新快照。刷新只读取本地数据。</span></div>
           <el-table :data="rows" v-loading="loading" border stripe empty-text="暂无符合条件的限时优惠。可先单次查询，或在“采集任务”中设置航线及日期范围。">
@@ -122,7 +140,7 @@ onUnmounted(() => clearInterval(timer))
     <el-dialog v-model="queryOpen" title="单次查询厦航优惠" width="570px" :close-on-click-modal="!querying" :show-close="!querying" :close-on-press-escape="!querying">
       <el-alert title="只查询一条航线、一天；首次也等待 30–60 秒。批量日期请使用采集任务。" type="info" :closable="false" />
       <el-form label-width="95px" style="margin-top:20px">
-        <el-form-item label="已有航线"><el-select v-model="selectedRoute" filterable placeholder="选择出发 → 到达" style="width:100%" :disabled="querying" @change="chooseRoute"><el-option v-for="r in routes" :key="r.id" :label="`${r.dpt} → ${r.arr}`" :value="r.id" /></el-select></el-form-item>
+        <el-form-item label="已有航线"><RouteSelect v-model="selectedRoute" :routes="routes" :disabled="querying" @change="chooseRoute" /></el-form-item>
         <el-form-item label="航班日期"><el-date-picker v-model="queryForm.flightDate" type="date" value-format="YYYY-MM-DD" :disabled="querying" /></el-form-item>
         <el-form-item label="承运筛选"><el-checkbox v-model="queryForm.mfOnly" :disabled="querying">全程 MF 实际承运</el-checkbox></el-form-item>
       </el-form>

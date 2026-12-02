@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { apiXiamenTasks, apiXiamenTaskCreate, apiXiamenTaskUpdate, apiXiamenTaskRun, apiXiamenTaskStop, apiXiamenTaskToggle, apiXiamenTaskDelete, apiXiamenTaskLogs } from '../api'
+import RouteSelect from './RouteSelect.vue'
 const props = defineProps({ routes: { type: Array, default: () => [] } })
 const emit = defineEmits(['refresh'])
 const tasks = ref([]), loading = ref(false), saving = ref(false), dialog = ref(false)
@@ -27,7 +28,7 @@ function edit(task) {
 }
 async function save() {
   if (!form.name.trim() || !form.routeIds.length) return ElMessage.warning('请填写名称并选择航线')
-  if (estimate.value.count < 1 || estimate.value.count > 200 || days.value > 30) return ElMessage.warning('请选择 1–30 天，航线数 × 天数不能超过 200')
+  if (estimate.value.count < 1 || days.value > 30) return ElMessage.warning('请选择航线及 1–30 天的日期范围')
   if (form.minDelaySec > form.maxDelaySec) return ElMessage.warning('最小间隔不能大于最大间隔')
   const payload = { ...form, fixedDateFrom: form.windowMode === 'fixed' ? form.fixedDateRange?.[0] : null, fixedDateTo: form.windowMode === 'fixed' ? form.fixedDateRange?.[1] : null }
   saving.value = true
@@ -92,14 +93,14 @@ onUnmounted(() => clearInterval(timer))
   <el-dialog v-model="dialog" :title="form.id ? '编辑厦航任务' : '新建厦航任务'" width="720px">
     <el-form label-width="115px">
       <el-form-item label="任务名称"><el-input v-model="form.name" maxlength="100" placeholder="例如：上海至墨尔本限时优惠" /></el-form-item>
-      <el-form-item label="航线"><el-select v-model="form.routeIds" multiple filterable style="width:100%" placeholder="从现有航线库选择"><el-option v-for="r in props.routes" :key="r.id" :value="r.id" :label="`${r.dpt} → ${r.arr}`" /></el-select><div class="hint">只使用机场三字码；不使用原航线的航班号、舱位或政策参数。需新增航线时前往“航班信息”。</div></el-form-item>
+      <el-form-item label="航线"><RouteSelect v-model="form.routeIds" :routes="props.routes" multiple /><div class="hint">只使用机场三字码；不使用原航线的航班号、舱位或政策参数。需新增航线时前往“航班信息”。</div></el-form-item>
       <el-form-item label="航班日期"><el-radio-group v-model="form.windowMode"><el-radio-button value="rolling">未来 N 天</el-radio-button><el-radio-button value="fixed">固定日期段</el-radio-button></el-radio-group></el-form-item>
       <el-form-item v-if="form.windowMode === 'rolling'" label="日期范围"><div class="inline">从 <el-input-number v-model="form.daysAhead" :min="0" :max="90" style="width:110px" /> 天后起，连续 <el-input-number v-model="form.daysCount" :min="1" :max="30" style="width:110px" /> 天</div><div class="hint">例如从 1 天后起连续 7 天，就是明天至第 7 天；每次执行自动移动窗口。</div></el-form-item>
       <el-form-item v-else label="日期范围"><el-date-picker v-model="form.fixedDateRange" type="daterange" value-format="YYYY-MM-DD" start-placeholder="开始日期" end-placeholder="结束日期" range-separator="至" /><div class="hint">最多 30 天，已过去的日期自动跳过，整个日期段结束后自动停用。</div></el-form-item>
       <el-form-item label="执行计划"><div class="inline">每 <el-input-number v-model="form.intervalDays" :min="1" :max="30" style="width:110px" /> 天 <el-time-select v-model="form.timeOfDay" start="00:00" end="23:55" step="00:05" style="width:130px" /> 执行（北京时间）</div></el-form-item>
       <el-form-item label="请求间隔"><div class="inline"><el-input-number v-model="form.minDelaySec" :min="30" :max="3600" style="width:130px" /> 至 <el-input-number v-model="form.maxDelaySec" :min="30" :max="3600" style="width:130px" /> 秒</div><div class="hint">首次也等待；每 10 次额外休息 3–5 分钟，所有厦航任务共用频率限制。</div></el-form-item>
       <el-form-item label="承运筛选"><el-checkbox v-model="form.mfOnly">仅保留每段均由厦航 MF 实际承运的优惠</el-checkbox></el-form-item>
-      <el-form-item label="执行量"><el-alert :closable="false" :type="estimate.count > 200 ? 'error' : 'info'" :title="`${form.routeIds.length} 条航线 × ${days} 天 = 最多 ${estimate.count} 次请求；约 ${estimate.minutes} 分钟（不含排队或冷却）`" /><div class="hint">每次最多 200 次；所有厦航任务及手动查询每天合计最多 200 次。没有优惠的查询同样占用一次请求。</div></el-form-item>
+      <el-form-item label="执行量"><el-alert :closable="false" type="info" :title="`${form.routeIds.length} 条航线 × ${days} 天 = 最多 ${estimate.count} 次请求；约 ${estimate.minutes} 分钟（不含排队或冷却）`" /><div class="hint">不限制每日及单次任务的查询总数；按间隔串行执行，可随时停止。没有优惠的查询同样计入今日请求次数。</div></el-form-item>
       <el-form-item label="定时启用"><el-switch v-model="form.enabled" /><span class="hint" style="margin-left:12px">默认停用，可先“执行一次”验证后再启用定时。</span></el-form-item>
     </el-form>
     <template #footer><el-button @click="dialog=false">取消</el-button><el-button type="primary" :loading="saving" @click="save">保存任务</el-button></template>

@@ -2,6 +2,8 @@
 """航班信息：预存储查询参数 CRUD（供定时任务选用）"""
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
+from sqlalchemy import func
+import re
 
 import auth
 from db import SessionLocal
@@ -61,12 +63,15 @@ def list_params(
     try:
         q = db.query(QueryParam)
         if keyword.strip():
-            kw = f"%{keyword.strip()}%"
+            kw = keyword.strip()
+            route_kw = re.sub(r"[\s→\-–—>]", "", kw).upper()
             q = q.filter(
-                (QueryParam.name.like(kw))
-                | (QueryParam.dpt.like(kw))
-                | (QueryParam.arr.like(kw))
-                | (QueryParam.flight_no.like(kw))
+                (QueryParam.name.contains(kw, autoescape=True))
+                | (QueryParam.dpt.contains(kw, autoescape=True))
+                | (QueryParam.arr.contains(kw, autoescape=True))
+                | (QueryParam.flight_no.contains(kw, autoescape=True))
+                | (QueryParam.remark.contains(kw, autoescape=True))
+                | (func.upper(QueryParam.dpt + QueryParam.arr).contains(route_kw or kw, autoescape=True))
             )
         items = q.order_by(QueryParam.id.desc()).all()
         return {"success": True, "data": [_serialize(p) for p in items]}
