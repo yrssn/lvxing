@@ -297,3 +297,40 @@ def task_logs(task_id: int, user: User = Depends(auth.get_current_user)):
             "startedAt": r.started_at.isoformat(), "finishedAt": r.finished_at.isoformat() if r.finished_at else None,
             "total": r.total, "completed": r.completed, "offerCount": r.offer_count, "message": r.message,
             "detail": r.detail or []} for r in rows]}
+
+
+@router.get("/browser")
+async def browser_status(user: User = Depends(auth.require_admin)):
+    import browser_client
+    if not browser_client.enabled():
+        return {"success": True, "data": {"enabled": False}}
+    try:
+        return {"success": True, "data": dict(await browser_client.call("/status"), enabled=True)}
+    except Exception:
+        return {"success": True, "data": {"enabled": True, "available": False,
+                "lastError": "浏览器服务无法连接，请检查容器状态"}}
+
+
+class BrowserModeIn(BaseModel):
+    maintenance: bool
+
+
+@router.post("/browser/mode")
+async def browser_mode(body: BrowserModeIn, user: User = Depends(auth.require_admin)):
+    import browser_client
+    if not browser_client.enabled():
+        raise HTTPException(400, "服务器未启用浏览器模式")
+    if service.gate.lock.locked():
+        raise HTTPException(409, "请先停止任务并等待当前查询结束")
+    async with service.gate.lock:
+        try:
+            result = await browser_client.call("/mode", body.model_dump())
+        except Exception:
+            raise HTTPException(503, "浏览器服务不可用或仍在查询，请稍后检查")
+        if not body.maintenance:
+            state = service.gate.state()
+            state["blocked"] = False
+            if state.get("cooldownUntil", 0) <= service.time.time():
+                state["reason"] = ""
+            service.gate.save(state)
+        return {"success": True, "data": result}

@@ -1,12 +1,26 @@
 <script setup>
-import { reactive, ref } from 'vue'
+import { onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { apiXiamenSaveSettings } from '../api'
+import { apiXiamenSaveSettings, apiXiamenBrowser, apiXiamenBrowserMode } from '../api'
 import { isAdmin } from '../composables/auth'
 defineProps({ state: { type: Object, default: () => ({}) } })
 const emit = defineEmits(['saved'])
 const form = reactive({ cookie: '', uds: '' })
-const saving = ref(false)
+const saving = ref(false), browser = ref({}), browserBusy = ref(false)
+async function refreshBrowser() {
+  if (!isAdmin()) return
+  try { browser.value = (await apiXiamenBrowser()).data } catch (e) { ElMessage.error(e.message) }
+}
+async function browserMode(maintenance) {
+  browserBusy.value = true
+  try {
+    await apiXiamenBrowserMode(maintenance)
+    await refreshBrowser(); emit('saved')
+    ElMessage.success(maintenance ? '已进入登录维护模式' : '已交还自动采集，请执行一次任务验证会话')
+  } catch (e) { ElMessage.error(e.message) }
+  finally { browserBusy.value = false }
+}
+onMounted(refreshBrowser)
 async function save() {
   if (!form.cookie.trim() || !form.uds.trim()) return ElMessage.warning('请同时填写 Cookie 和 uds')
   saving.value = true
@@ -22,6 +36,19 @@ async function save() {
 
 <template>
   <div style="max-width: 900px">
+    <div v-if="state.collector === 'browser'">
+      <el-alert title="服务器浏览器模式：由官网生成请求凭据，无需粘贴 Cookie 和 uds。" type="info" :closable="false" />
+      <p>先进入维护模式，通过 SSH 隧道打开远程浏览器，完成登录或验证码后交还自动采集。交还不代表登录已验证，请执行一次任务确认。</p>
+      <p v-if="isAdmin()">浏览器：{{ !browser.available ? '未连接' : browser.busy ? '正在采集' : browser.maintenance ? '登录维护中' : '已交还采集' }}</p>
+      <el-alert v-if="browser.lastError" :title="browser.lastError" type="warning" :closable="false" />
+      <div v-if="isAdmin()" style="margin:16px 0">
+        <el-button :disabled="state.busy || browserBusy" @click="browserMode(true)">进入登录维护</el-button>
+        <el-button type="primary" :disabled="state.busy || browserBusy || !browser.available" @click="browserMode(false)">完成登录，交还采集</el-button>
+        <el-button @click="refreshBrowser">刷新浏览器状态</el-button>
+      </div>
+      <p class="hint">远程浏览器默认只在服务器 127.0.0.1:6080 开放；连接方式见仓库 docs/server-browser.md。登录后需手动恢复已停用的定时任务。</p>
+    </div>
+    <template v-else>
     <el-alert :type="state.configured ? 'success' : 'warning'" :closable="false" show-icon
       :title="state.configured ? `已配置厦航会话 · 更新于 ${state.updatedAt?.replace('T', ' ')}` : '尚未配置厦航会话'" />
     <p class="hint">从厦航航班查询的同一条 shopping 请求中复制 Cookie 和 uds。两者独立于九旅行 Cookie；保存不会发送请求，也不会清除当天配额或冷却时间。保存后不回显凭据。</p>
@@ -32,6 +59,7 @@ async function save() {
       <span v-if="state.busy" class="hint"> 请先停止任务，等待当前查询结束。</span>
     </el-form>
     <el-alert v-else title="请联系管理员更新厦航会话" type="info" :closable="false" />
+    </template>
     <el-divider />
     <h3>采集规则</h3>
     <ul class="rules">

@@ -7,6 +7,7 @@ from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 
 import httpx
+import browser_client
 
 from models import AppSetting, XiamenOffer, XiamenQuery
 from xiamen_parser import ResponseFormatError, parse_offers
@@ -69,7 +70,7 @@ def response_error(response, data):
     """不要把 HTTP 200 当作业务成功，也不要把限流当作无优惠。"""
     code, tip = data.get("code"), str(data.get("tip", "")).lower()
     if response.status_code == 401 or code == 1001 or "uds-empty" in tip or "token" in tip or "登录" in tip:
-        return "session", "厦航会话已失效或缺失，请更新 Cookie 和 uds；本次采集已停止"
+        return "session", ("厦航会话已失效，请进入浏览器维护完成登录，再交还采集" if browser_client.enabled() else "厦航会话已失效或缺失，请更新 Cookie 和 uds；本次采集已停止")
     if response.status_code in (403, 429) or code == 956100 or any(k in tip for k in ("captcha", "验证", "频繁", "风控")):
         return "risk", "厦航返回限流或验证要求，本次采集已停止并进入冷却"
     if response.status_code != 200 or data.get("success") is not True or code != 0:
@@ -138,7 +139,7 @@ class RequestGate:
         state["nextAllowed"] = self.clock() + 90
         self.save(state)
         if progress:
-            progress("正在查询厦航；单次最多等待 45 秒")
+            progress("正在查询厦航；浏览器模式最多等待 115 秒" if browser_client.enabled() else "正在查询厦航；单次最多等待 45 秒")
         try:
             response = await operation()
             try:
@@ -179,7 +180,8 @@ gate = RequestGate()
 def public_settings():
     session, state = read_setting(SESSION_KEY), gate.state()
     return {
-        "configured": bool(session.get("cookie") and session.get("uds")),
+        "configured": browser_client.enabled() or bool(session.get("cookie") and session.get("uds")),
+        "collector": "browser" if browser_client.enabled() else "http",
         "updatedAt": session.get("updatedAt", ""), "dailyLimit": DAILY_LIMIT,
         "todayCount": state.get("count", 0), "blocked": bool(state.get("blocked")),
         "reason": state.get("reason", ""), "busy": gate.lock.locked(),
@@ -220,15 +222,17 @@ async def collect(origin, destination, flight_date, mf_only=True, task_id=None,
                 rows = [r.payload for r in db.query(XiamenOffer).filter_by(query_id=recent.id).all()]
                 return query_result(recent, rows, True)
         session = read_setting(SESSION_KEY)
-        if not session.get("cookie") or not session.get("uds"):
+        if not browser_client.enabled() and (not session.get("cookie") or not session.get("uds")):
             raise CollectionStopped("请先配置厦航 Cookie 和 uds", "session")
         headers = {"Accept": "application/json, text/plain, */*", "Accept-Language": "zh-CN",
                    "Origin": "https://www.xiamenair.com", "Referer": "https://www.xiamenair.com/",
                    "channel": "PCWEB", "plat": "WEBSITE", "curLanguage": "zh",
                    "device": session.get("device", "45a0c29c983707ed4849da86091a3103"),
-                   "Cookie": session["cookie"], "uds": session["uds"],
+                   "Cookie": session.get("cookie", ""), "uds": session.get("uds", ""),
                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"}
         async def operation():
+            if browser_client.enabled():
+                return await browser_client.shopping(origin, destination, flight_date)
             async with httpx.AsyncClient(timeout=45, follow_redirects=False) as client:
                 return await client.post(URL, headers=headers, json=request_body(origin, destination, flight_date))
         data = await gate.send(operation, min_delay, max_delay, stopped, progress)

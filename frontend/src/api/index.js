@@ -71,3 +71,6 @@ export const apiXiamenTaskStop = (id) => post(`/api/xiamenair/tasks/${id}/stop`)
 export const apiXiamenTaskToggle = (id, enabled) => post(`/api/xiamenair/tasks/${id}/toggle`, { enabled })
 export const apiXiamenTaskDelete = (id) => del(`/api/xiamenair/tasks/${id}`)
 export const apiXiamenTaskLogs = (id) => get(`/api/xiamenair/tasks/${id}/logs`)
+
+export const apiXiamenBrowser = () => get('/api/xiamenair/browser')
+export const apiXiamenBrowserMode = (maintenance) => post('/api/xiamenair/browser/mode', { maintenance })

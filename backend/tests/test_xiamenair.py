@@ -240,6 +240,48 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         with self.sessions() as s:
             t=s.get(XiamenTask,tid);self.assertEqual(t.enabled,0);self.assertIsNone(t.next_run_at)
             log=s.query(XiamenTaskLog).one();self.assertEqual(log.status,'blocked');self.assertEqual(len(log.detail),1)
+    async def test_resume_only_unfinished_dates_on_same_day(self):
+        tid=self.task()
+        with self.sessions() as session:
+            first_date=scheduler.task_dates(session.get(XiamenTask,tid))[0]
+            snap=XiamenQuery(dpt='SHA',arr='MEL',flight_date=first_date,source='task',task_id=tid,mf_only=1,row_count=2)
+            session.add(snap);session.flush()
+            session.add(XiamenTaskLog(task_id=tid,trigger_type='manual',status='blocked',total=2,
+                completed=1,offer_count=2,started_at=service.now_cn(),detail=[
+                {'dpt':'SHA','arr':'MEL','flightDate':str(first_date),'queryId':snap.id,'rowCount':2}]))
+            session.commit()
+        fake=AsyncMock(return_value={'queryId':99,'rowCount':3,'cached':False,'message':'ok'})
+        with patch.object(service,'collect',fake): await scheduler.run_task(tid,'manual')
+        self.assertEqual(fake.await_count,1)
+        self.assertEqual(fake.await_args.args[2],first_date+timedelta(days=1))
+        with self.sessions() as session:
+            log=session.query(XiamenTaskLog).order_by(XiamenTaskLog.id.desc()).first()
+            self.assertEqual(log.completed,2)
+            self.assertEqual(log.offer_count,5)
+            self.assertTrue(log.detail[0]['resumed'])
+
+    async def test_browser_collector_does_not_require_saved_cookie(self):
+        import browser_client
+        fake_gate=service.RequestGate()
+        async def send(operation,*args):
+            return (await operation()).json()
+        fake_gate.send=send
+        with patch.object(service,'gate',fake_gate), patch.object(browser_client,'enabled',return_value=True), patch.object(browser_client,'shopping',AsyncMock(return_value=httpx.Response(200,json=FIXTURE))) as shopping:
+            result=await service.collect('SHA','MEL',date(2026,11,25))
+            self.assertEqual(result['rowCount'],2)
+            shopping.assert_awaited_once()
+
+    async def test_browser_handover_preserves_cooldown_and_quota(self):
+        import browser_client
+        state=service.gate.state();state.update(count=7,blocked=True,cooldownUntil=service.time.time()+3600)
+        service.gate.save(state)
+        with patch.object(browser_client,'enabled',return_value=True), patch.object(browser_client,'call',AsyncMock(return_value={'maintenance':False})):
+            result=self.client.post('/api/xiamenair/browser/mode',json={'maintenance':False})
+            self.assertEqual(result.status_code,200)
+        state=service.gate.state()
+        self.assertFalse(state['blocked']);self.assertEqual(state['count'],7)
+        self.assertGreater(state['cooldownUntil'],service.time.time())
+
     async def test_stop_before_task_sends_nothing(self):
         tid=self.task(stop_requested=1)
         fake=AsyncMock()

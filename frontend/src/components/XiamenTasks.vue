@@ -105,7 +105,7 @@ onUnmounted(() => clearInterval(timer))
     <template #footer><el-button @click="dialog=false">取消</el-button><el-button type="primary" :loading="saving" @click="save">保存任务</el-button></template>
   </el-dialog>
   <el-drawer v-model="drawer" :title="`${logTask?.name || ''} · 进度与日志`" size="75%">
-    <p class="hint">每 5 秒自动刷新。停止后保留已完成数据；当前在途请求最多等待 45 秒。</p>
+    <p class="hint">每 5 秒自动刷新。停止后保留已完成数据；当前在途请求最多等待 115 秒。</p>
     <el-table :data="logs" border>
       <el-table-column type="expand"><template #default="{ row }"><el-table :data="row.detail" size="small"><el-table-column label="航线"><template #default="{ row: d }">{{ d.dpt }}→{{ d.arr }}</template></el-table-column><el-table-column prop="flightDate" label="日期" /><el-table-column prop="rowCount" label="优惠数" /><el-table-column label="来源"><template #default="{ row: d }">{{ d.cached ? '10 分钟缓存' : '查询' }}</template></el-table-column><el-table-column prop="error" label="停止原因" min-width="220" /></el-table></template></el-table-column>
       <el-table-column label="开始时间" width="165"><template #default="{ row }">{{ row.startedAt.replace('T',' ') }}</template></el-table-column>
