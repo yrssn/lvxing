@@ -28,9 +28,25 @@ FIXTURE = json.loads((Path(__file__).parent / "fixtures/xiamen_shopping.json").r
 class ParserTests(unittest.TestCase):
     def test_schema_failure_identifies_missing_field_without_payload(self):
         with self.assertRaisesRegex(ResponseFormatError, r"result.offers.*缺少字段 offers"):
-            parse_offers({'success': True, 'code': 0, 'result': {'odInfos': [], 'private': 'secret'}})
+            parse_offers({'success': True, 'code': 0, 'result': {'odInfos': [{'flightInfos': [{}]}], 'private': 'secret'}})
         with self.assertRaisesRegex(ResponseFormatError, r"result.odInfos.*TypeError"):
             parse_offers({'success': True, 'code': 0, 'result': None})
+
+    def test_explicitly_empty_flights_do_not_require_price_index(self):
+        for od_infos in ([], [{'flightInfos': []}], [{'flightInfos': []}, {'flightInfos': []}]):
+            with self.subTest(od_infos=od_infos):
+                self.assertEqual(parse_offers({'success': True, 'code': 0, 'result': {'odInfos': od_infos}}), [])
+
+    def test_unknown_empty_shape_is_not_silently_treated_as_no_flights(self):
+        for result in ({}, {'odInfos': None}, {'odInfos': {}}, {'odInfos': [{}]},
+                       {'odInfos': [{'flightInfos': None}]}, {'odInfos': [None]}):
+            with self.subTest(result=result), self.assertRaises(ResponseFormatError):
+                parse_offers({'success': True, 'code': 0, 'result': result})
+
+    def test_empty_first_itinerary_does_not_hide_nonempty_second(self):
+        with self.assertRaisesRegex(ResponseFormatError, '缺少字段 offers'):
+            parse_offers({'success': True, 'code': 0, 'result': {
+                'odInfos': [{'flightInfos': []}, {'flightInfos': [{}]}]}})
 
     def test_real_prices_promotions_timezone_and_brand_dedup(self):
         rows = parse_offers(FIXTURE)

@@ -55,11 +55,21 @@ def parse_offers(data, mf_only=True, flight_date=None):
         result = data["result"]
         stage = "result.odInfos 行程列表"
         od_infos = result["odInfos"]
+        if not isinstance(od_infos, list):
+            raise ResponseFormatError("厦航响应结构变化：result.odInfos 必须为列表，已停止采集")
+        # A successful search with explicitly empty flight lists needs no price
+        # index. Missing/null lists are not evidence of an empty search.
+        stage = "odInfos.flightInfos 航班列表"
+        for od in od_infos:
+            if not isinstance(od, dict) or not isinstance(od.get("flightInfos"), list):
+                raise ResponseFormatError("厦航响应结构变化：odInfos.flightInfos 缺失或不是列表，已停止采集")
+        if not any(od["flightInfos"] for od in od_infos):
+            return []
         stage = "result.offers 报价索引"
         offers = result["offers"]
         stage = "result.refData 参考数据"
         ref = result["refData"]
-        if not isinstance(od_infos, list) or not isinstance(offers, dict):
+        if not isinstance(offers, dict) or not isinstance(ref, dict):
             raise ResponseFormatError("厦航响应结构变化，已停止采集")
         rows, seen = [], set()
         for od in od_infos:
