@@ -178,6 +178,22 @@ class GateTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DatabaseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_sms_requires_admin_and_success_preserves_risk_cooldown(self):
+        state = service.gate.state()
+        state.update(errorKind='risk', cooldownUntil=service.time.time() + 3600, count=9)
+        service.gate.save(state)
+        with patch('browser_client.enabled', return_value=True), \
+             patch('browser_client.call', AsyncMock(return_value={'success': True, 'message': '已验证'})) as transport:
+            response = self.client.post('/api/xiamenair/browser/login/sms', json={'challengeId': 'abc', 'code': '123456'})
+            self.assertTrue(response.json()['success'])
+            self.assertNotIn('123456', response.text)
+            self.assertEqual(service.gate.state()['cooldownUntil'], state['cooldownUntil'])
+            self.assertEqual(service.gate.state()['count'], 9)
+            self.app.dependency_overrides.pop(auth.require_admin)
+            self.app.dependency_overrides[auth.get_current_user] = lambda: User(id=2, username='viewer', is_admin=0)
+            self.assertEqual(self.client.post('/api/xiamenair/browser/login/sms', json={'challengeId': 'abc', 'code': '123456'}).status_code, 403)
+            self.assertEqual(transport.await_count, 1)
+
     async def test_login_retry_preserves_real_gate_count_and_spacing(self):
         clock = Clock()
         actual_gate = service.RequestGate(clock=lambda: clock.now, sleep=clock.sleep, uniform=lambda a, b: a)

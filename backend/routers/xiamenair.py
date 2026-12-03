@@ -402,6 +402,34 @@ async def auto_login_test(user: User = Depends(auth.require_admin)):
         return result
 
 
+class SmsLoginIn(BaseModel):
+    challengeId: str = Field(max_length=128)
+    code: SecretStr
+
+
+@router.post("/browser/login/sms")
+async def sms_login(body: SmsLoginIn, user: User = Depends(auth.require_admin)):
+    import browser_client
+    code = body.code.get_secret_value().strip()
+    if not re.fullmatch(r"[0-9]{4,8}", code):
+        raise HTTPException(400, "请输入 4–8 位数字短信验证码")
+    if not browser_client.enabled():
+        raise HTTPException(400, "服务器未启用浏览器模式")
+    if service.gate.lock.locked():
+        raise HTTPException(409, "请等待当前操作结束")
+    async with service.gate.lock:
+        try:
+            result = await browser_client.call('/login/sms', {'challengeId': body.challengeId, 'code': code})
+        except Exception:
+            raise HTTPException(409, "验证码未提交，请刷新浏览器状态；页面可能已变化、正在处理或提交次数过多") from None
+        state = service.gate.state()
+        if result.get("success") and state.get("errorKind") == "session":
+            state.update(blocked=False, reason="", errorKind="")
+            service.gate.save(state)
+        # Never clear risk cooldown or automatically enable scheduled tasks.
+        return result
+
+
 @router.post("/browser/window/reset")
 async def reset_browser_window(user: User = Depends(auth.require_admin)):
     import browser_client

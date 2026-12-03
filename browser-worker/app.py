@@ -21,6 +21,7 @@ lock = asyncio.Lock()
 context = None
 maintenance = True  # Restart always requires explicit operator handover.
 last_error = ""
+pending_sms = None  # Page-bound, in-memory only. Never persist an SMS code.
 LOGIN_URL = ("https://ecipuia.xiamenair.com/api/v1/oauth2/authorize?uia_type=st&lang=zh-cn"
              "&client_id=uiaweb_client&redirect_uri=https%3A%2F%2Fwww.xiamenair.com%2Fzh-cn%2Flogin-success.html")
 
@@ -110,7 +111,46 @@ def is_member_response(response):
         and parsed.path.endswith("/user/mem/info") and response.status == 200)
 
 
-async def perform_login(page, account, password):
+async def has_sms_challenge(page):
+    try:
+        if not is_login_url(page.url):
+            return False
+        text = await page.locator("body").inner_text(timeout=2000)
+        return ("新设备" in text and "已发送验证码" in text
+                and await page.get_by_placeholder("请输入验证码", exact=True).is_visible())
+    except Exception:
+        return False
+
+
+async def sms_status():
+    global pending_sms
+    if context is None:
+        pending_sms = None
+        return {"waiting": False}
+    if not lock.locked():
+        found = None
+        for page in list(context.pages):
+            if await has_sms_challenge(page):
+                found = page
+                break
+        if found is None:
+            pending_sms = None
+        else:
+            try:
+                marker = await found.evaluate("() => window.__lvxingSmsChallengeId || null")
+                if not pending_sms or pending_sms["page"] is not found or marker != pending_sms["id"]:
+                    challenge_id = secrets.token_urlsafe(24)
+                    await found.evaluate("id => { window.__lvxingSmsChallengeId = id }", challenge_id)
+                    pending_sms = {"page": found, "id": challenge_id, "attempts": 0, "nextAttempt": 0}
+            except Exception:
+                pending_sms = None
+    if not pending_sms:
+        return {"waiting": False}
+    return {"waiting": True, "challengeId": pending_sms["id"],
+            "attemptsLeft": max(0, 3 - pending_sms["attempts"])}
+
+
+async def perform_login(page, account, password, sms_code=None):
     """Use the ordinary official form; only a successful member response verifies login."""
     verified = asyncio.Event()
     readers = set()
@@ -135,6 +175,14 @@ async def perform_login(page, account, password):
     try:
         async with asyncio.timeout(85):
             await page.bring_to_front()
+            if sms_code is not None:
+                # Continue the existing challenge. Do not navigate or resend SMS.
+                if not await has_sms_challenge(page):
+                    return False
+                await page.get_by_placeholder("请输入验证码", exact=True).fill(sms_code, timeout=5000)
+                await page.get_by_role("button", name="登录", exact=True).click(timeout=5000)
+                await asyncio.wait_for(verified.wait(), timeout=40)
+                return True
             await page.goto(LOGIN_URL, wait_until="commit", timeout=30000)
             form = page.get_by_placeholder("请输入白鹭卡号/证件号码/手机号", exact=True)
             for _ in range(40):
@@ -156,8 +204,13 @@ async def perform_login(page, account, password):
             await page.locator('input[type="checkbox"]:visible').check(timeout=5000)
             await page.get_by_role("button", name="登录", exact=True).click(timeout=5000)
             # Never solve a challenge or submit twice. Leave failures visible in noVNC.
-            await asyncio.wait_for(verified.wait(), timeout=40)
-            return True
+            for _ in range(80):
+                if verified.is_set():
+                    return True
+                if await has_sms_challenge(page):
+                    return False
+                await asyncio.sleep(0.5)
+            return False
     except Exception:
         return False  # Never return Playwright errors: these can include filled values.
     finally:
@@ -172,6 +225,8 @@ async def login_once(manual=False):
     global maintenance, last_error
     if lock.locked():
         raise HTTPException(409, "请等待当前操作结束")
+    if (await sms_status()).get("waiting"):
+        return {"success": False, "message": "官网正在等待新设备短信验证，请直接在系统填写验证码，不要重新发起登录"}
     async with lock:
         try:
             value = load_credentials()
@@ -192,7 +247,9 @@ async def login_once(manual=False):
                 store_credentials(value)
                 maintenance, last_error = False, ""
                 return {"success": True, "message": "官网会员信息验证成功，已交还采集"}
-            last_error = "自动登录未通过验证；请查看远程浏览器，检查密码或完成人工验证码后再恢复"
+            last_error = ("等待新设备短信验证，请到厦航连接设置填写手机收到的验证码"
+                          if await has_sms_challenge(context.pages[0]) else
+                          "自动登录未通过验证；请查看远程浏览器，检查密码或完成人工验证码后再恢复")
         except Exception:
             maintenance = True
             last_error = "自动登录配置或浏览器不可用，请检查配置及远程页面"
@@ -233,6 +290,52 @@ async def lifespan(app):
 
 app = FastAPI(lifespan=lifespan, dependencies=[Depends(authorized)])
 app.post("/login/config")(save_login_config)
+
+
+class SmsRequest(BaseModel):
+    challengeId: str = Field(max_length=128)
+    code: SecretStr
+
+
+@app.post("/login/sms")
+async def submit_sms(body: SmsRequest):
+    global maintenance, last_error, pending_sms
+    code = body.code.get_secret_value().strip()
+    if not re.fullmatch(r"[0-9]{4,8}", code):
+        raise HTTPException(400, "请输入 4–8 位数字短信验证码")
+    if lock.locked():
+        raise HTTPException(409, "请等待当前操作结束")
+    async with lock:
+        challenge = pending_sms
+        if not challenge or not secrets.compare_digest(challenge["id"], body.challengeId):
+            raise HTTPException(409, "验证页面已变化，请刷新浏览器状态")
+        page = challenge["page"]
+        try:
+            valid = (await has_sms_challenge(page) and
+                     await page.evaluate("() => window.__lvxingSmsChallengeId || null") == challenge["id"])
+        except Exception:
+            valid = False
+        if not valid:
+            pending_sms = None
+            raise HTTPException(409, "验证页面已失效，请重新检查登录页面")
+        if challenge["attempts"] >= 3 or time.time() < challenge["nextAttempt"]:
+            raise HTTPException(429, "提交过于频繁或本页已尝试三次，请稍后在远程浏览器检查")
+        challenge["attempts"] += 1
+        challenge["nextAttempt"] = time.time() + 10
+        maintenance = True
+        if await perform_login(page, "", "", sms_code=code):
+            pending_sms = None
+            try:
+                value = load_credentials()
+                if value:
+                    value["needsAttention"] = False
+                    store_credentials(value)
+            except Exception:
+                pass  # Actual login success must not be discarded for a config IO error.
+            maintenance, last_error = False, ""
+            return {"success": True, "message": "短信验证及官网登录验证成功，可回任务页继续执行；定时任务需手动启用"}
+        last_error = "短信验证尚未成功，请检查验证码是否正确或过期；页面已保留，可重新填写或进入远程浏览器检查"
+        return {"success": False, "message": last_error}
 
 
 class LoginRequest(BaseModel):
@@ -278,7 +381,8 @@ async def reset_window():
 @app.get("/status")
 async def status():
     return {"available": context is not None, "maintenance": maintenance,
-            "busy": lock.locked(), "lastError": last_error, "autoLogin": public_credentials()}
+            "busy": lock.locked(), "lastError": last_error, "autoLogin": public_credentials(),
+            "sms": await sms_status()}
 
 
 class Mode(BaseModel):
@@ -290,6 +394,8 @@ async def mode(body: Mode):
     global maintenance, last_error
     if lock.locked():
         raise HTTPException(409, "采集中，请先停止任务并等待当前请求结束")
+    if not body.maintenance and (await sms_status()).get("waiting"):
+        raise HTTPException(409, "请先完成新设备短信验证，再交还采集")
     async with lock:
         maintenance = body.maintenance
         last_error = ""

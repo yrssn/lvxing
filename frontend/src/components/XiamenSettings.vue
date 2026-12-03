@@ -1,7 +1,7 @@
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { apiXiamenSaveSettings, apiXiamenBrowser, apiXiamenBrowserMode, apiXiamenRecover, apiXiamenResetWindow, apiXiamenLoginConfig, apiXiamenLoginTest } from '../api'
+import { apiXiamenSaveSettings, apiXiamenBrowser, apiXiamenBrowserMode, apiXiamenRecover, apiXiamenResetWindow, apiXiamenLoginConfig, apiXiamenLoginTest, apiXiamenLoginSms } from '../api'
 import { isAdmin } from '../composables/auth'
 defineProps({ state: { type: Object, default: () => ({}) } })
 const emit = defineEmits(['saved'])
@@ -11,6 +11,20 @@ const recovering = ref(false)
 const recoveryMessage = ref('')
 const loginForm = reactive({ enabled: false, account: '', password: '', consent: false })
 const loginMessage = ref('')
+const smsCode = ref(''), smsMessage = ref('')
+let refreshTimer, refreshing = false
+async function submitSms() {
+  if (!/^[0-9]{4,8}$/.test(smsCode.value.trim())) return ElMessage.warning('请输入 4–8 位数字短信验证码')
+  browserBusy.value = true; smsMessage.value = '正在提交验证码并验证登录…'
+  const code = smsCode.value.trim()
+  smsCode.value = ''
+  try {
+    const result = await apiXiamenLoginSms({ challengeId: browser.value.sms.challengeId, code })
+    smsMessage.value = result.message
+    await refreshBrowser(false); emit('saved')
+  } catch (e) { smsMessage.value = e.message }
+  finally { browserBusy.value = false }
+}
 async function saveLogin(clear = false) {
   browserBusy.value = true; loginMessage.value = ''
   try {
@@ -46,12 +60,16 @@ async function recover() {
   } catch (e) { ElMessage.error(e.message) }
   finally { recovering.value = false }
 }
-async function refreshBrowser() {
-  if (!isAdmin()) return
+async function refreshBrowser(syncForm = true) {
+  if (!isAdmin() || refreshing) return
+  refreshing = true
   try {
-    browser.value = (await apiXiamenBrowser()).data
-    loginForm.enabled = !!browser.value.autoLogin?.enabled
-  } catch (e) { ElMessage.error(e.message) }
+    const data = (await apiXiamenBrowser()).data
+    if (data.sms?.challengeId !== browser.value.sms?.challengeId) smsCode.value = ''
+    browser.value = data
+    if (syncForm) loginForm.enabled = !!browser.value.autoLogin?.enabled
+  } catch (e) { if (syncForm) ElMessage.error(e.message) }
+  finally { refreshing = false }
 }
 async function browserMode(maintenance) {
   browserBusy.value = true
@@ -62,7 +80,11 @@ async function browserMode(maintenance) {
   } catch (e) { ElMessage.error(e.message) }
   finally { browserBusy.value = false }
 }
-onMounted(refreshBrowser)
+onMounted(() => {
+  refreshBrowser()
+  refreshTimer = setInterval(() => { if (!browserBusy.value) refreshBrowser(false) }, 5000)
+})
+onUnmounted(() => clearInterval(refreshTimer))
 async function save() {
   if (!form.cookie.trim() || !form.uds.trim()) return ElMessage.warning('请同时填写 Cookie 和 uds')
   saving.value = true
@@ -79,7 +101,7 @@ async function save() {
 <template>
   <div style="max-width: 900px">
     <div v-if="isAdmin()" style="margin-bottom:20px">
-      <el-button type="warning" :loading="recovering" :disabled="state.busy || browserBusy" @click="recover">清除错误并恢复</el-button>
+      <el-button type="warning" :loading="recovering" :disabled="state.busy || browserBusy || browser.sms?.waiting" @click="recover">清除错误并恢复</el-button>
       <p class="hint">修复问题、完成登录后，点击恢复可清除解析或网络错误的冷却，并交还浏览器采集。不会自动执行或启用定时任务；航司限流及验证冷却需等待结束。</p>
       <el-alert v-if="recoveryMessage" :title="recoveryMessage" type="success" :closable="false" show-icon />
     </div>
@@ -88,9 +110,20 @@ async function save() {
       <p>先进入维护模式，通过 SSH 隧道打开远程浏览器，完成登录或验证码后交还自动采集。交还不代表登录已验证，请执行一次任务确认。</p>
       <p v-if="isAdmin()">浏览器：{{ !browser.available ? '未连接' : browser.busy ? '正在采集' : browser.maintenance ? '登录维护中' : '已交还采集' }}</p>
       <el-alert v-if="browser.lastError" :title="browser.lastError" type="warning" :closable="false" />
+      <div v-if="isAdmin() && browser.sms?.waiting" style="margin:20px 0">
+        <el-alert title="等待新设备短信验证：验证码已由厦航发送到绑定手机，请在下方填写" type="warning" :closable="false" show-icon />
+        <el-form label-position="top" @submit.prevent="submitSms">
+          <el-form-item label="短信验证码">
+            <el-input v-model="smsCode" inputmode="numeric" maxlength="8" autocomplete="one-time-code" placeholder="输入手机收到的短信验证码" style="max-width:300px" :disabled="browserBusy" />
+          </el-form-item>
+          <el-button type="primary" :loading="browserBusy" :disabled="state.busy || browser.busy || browser.sms.attemptsLeft === 0" @click="submitSms">提交验证码并验证登录</el-button>
+        </el-form>
+        <p class="hint">在当前官网页面提交，不刷新页面，也不会重复发送短信。验证成功后到任务页继续执行；验证码错误或过期请检查提示。本页最多提交三次。</p>
+      </div>
+      <el-alert v-if="smsMessage" :title="smsMessage" type="info" :closable="false" />
       <div v-if="isAdmin()" style="margin:16px 0">
         <el-button :disabled="state.busy || browserBusy" @click="browserMode(true)">进入登录维护</el-button>
-        <el-button type="primary" :disabled="state.busy || browserBusy || !browser.available" @click="browserMode(false)">完成登录，交还采集</el-button>
+        <el-button type="primary" :disabled="state.busy || browserBusy || browser.sms?.waiting || !browser.available" @click="browserMode(false)">完成登录，交还采集</el-button>
         <el-button @click="refreshBrowser">刷新浏览器状态</el-button>
         <el-button :disabled="state.busy || browserBusy || !browser.available" @click="resetWindow">重置浏览器窗口</el-button>
       </div>
@@ -110,7 +143,7 @@ async function save() {
           <p class="hint"><a href="https://ffp.xiamenair.com/zh-cn/handbook" target="_blank" rel="noopener noreferrer">会员手册</a> · <a href="https://www.xiamenair.com/brandnew_CN/travel-transport-clause.html" target="_blank" rel="noopener noreferrer">隐私通知</a></p>
         </el-form-item>
         <el-button type="primary" :disabled="state.busy || browserBusy || !browser.available" @click="saveLogin()">保存自动登录设置</el-button>
-        <el-button :disabled="state.busy || browserBusy || !browser.autoLogin?.enabled" @click="testLogin">测试自动登录</el-button>
+        <el-button :disabled="state.busy || browserBusy || browser.sms?.waiting || !browser.autoLogin?.enabled" @click="testLogin">测试自动登录</el-button>
         <el-button type="danger" plain :disabled="state.busy || browserBusy" @click="saveLogin(true)">删除已保存账号密码</el-button>
         <p class="hint">密码加密保存，不回显。测试成功后可到任务页执行一次，已有任务仍需自行启用。</p>
         <el-alert v-if="browser.autoLogin?.needsAttention" title="自动登录需要检查，请确认配置或在远程浏览器完成验证后测试" type="warning" :closable="false" />

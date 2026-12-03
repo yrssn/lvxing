@@ -125,6 +125,53 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AutoLoginTests(unittest.IsolatedAsyncioTestCase):
+    async def test_sms_is_bound_to_existing_page_and_success_clears_pending(self):
+        page = SimpleNamespace(evaluate=AsyncMock(return_value="challenge"))
+        challenge = {"id": "challenge", "page": page, "attempts": 0, "nextAttempt": 0}
+        with patch.object(worker, "pending_sms", challenge), patch.object(worker, "lock", asyncio.Lock()), \
+             patch.object(worker, "has_sms_challenge", AsyncMock(return_value=True)), \
+             patch.object(worker, "perform_login", AsyncMock(return_value=True)) as perform, \
+             patch.object(worker, "maintenance", True):
+            result = await worker.submit_sms(worker.SmsRequest(challengeId="challenge", code="123456"))
+            self.assertTrue(result["success"])
+            self.assertFalse(worker.maintenance)
+            self.assertIsNone(worker.pending_sms)
+            perform.assert_awaited_once_with(page, "", "", sms_code="123456")
+            self.assertNotIn("123456", json.dumps(result))
+            self.assertFalse(self.config.exists())
+
+    async def test_sms_rejects_stale_page_and_limits_attempts(self):
+        for marker, attempts, expected in [("new-document", 0, 409), ("challenge", 3, 429)]:
+            page = SimpleNamespace(evaluate=AsyncMock(return_value=marker))
+            challenge = {"id": "challenge", "page": page, "attempts": attempts, "nextAttempt": 0}
+            with patch.object(worker, "pending_sms", challenge), patch.object(worker, "lock", asyncio.Lock()), \
+                 patch.object(worker, "has_sms_challenge", AsyncMock(return_value=True)), \
+                 patch.object(worker, "perform_login", AsyncMock()) as perform:
+                with self.assertRaises(worker.HTTPException) as error:
+                    await worker.submit_sms(worker.SmsRequest(challengeId="challenge", code="123456"))
+                self.assertEqual(error.exception.status_code, expected)
+                perform.assert_not_awaited()
+
+    async def test_wrong_sms_preserves_page_and_maintenance_without_persisting_code(self):
+        page = SimpleNamespace(evaluate=AsyncMock(return_value="challenge"))
+        challenge = {"id": "challenge", "page": page, "attempts": 0, "nextAttempt": 0}
+        with patch.object(worker, "pending_sms", challenge), patch.object(worker, "lock", asyncio.Lock()), \
+             patch.object(worker, "has_sms_challenge", AsyncMock(return_value=True)), \
+             patch.object(worker, "perform_login", AsyncMock(return_value=False)), patch.object(worker, "maintenance", False):
+            result = await worker.submit_sms(worker.SmsRequest(challengeId="challenge", code="123456"))
+            self.assertFalse(result["success"])
+            self.assertTrue(worker.maintenance)
+            self.assertIs(worker.pending_sms["page"], page)
+            self.assertEqual(challenge["attempts"], 1)
+            self.assertNotIn("code", challenge)
+            self.assertFalse(self.config.exists())
+
+    async def test_pending_sms_prevents_password_login_from_reloading_page(self):
+        with patch.object(worker, "lock", asyncio.Lock()), patch.object(worker, "sms_status", AsyncMock(return_value={"waiting": True})), \
+             patch.object(worker, "perform_login", AsyncMock()) as perform:
+            self.assertFalse((await worker.login_once(manual=True))["success"])
+            perform.assert_not_awaited()
+
     async def test_official_form_requires_member_response_and_stops_at_captcha(self):
         for captcha in (False, True):
             listeners = {}
