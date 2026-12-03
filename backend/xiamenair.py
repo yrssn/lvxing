@@ -79,7 +79,7 @@ def response_error(response, data):
         return "session", ("厦航拒绝查询：请求凭据 uds 缺失" + detail +
             ("；不等同于账号退出，请检查远程查询页，处理后点击清除错误并恢复" if browser_client.enabled()
              else "；请更新同一次查询的 Cookie 和 uds"))
-    if response.status_code == 401 or code == 1001 or "登录" in tip:
+    if response.status_code == 401 or code == 1001 or (response.status_code == 400 and code == 1003) or "登录" in tip:
         return "session", "厦航要求重新认证" + detail + "；请检查登录状态，完成登录后恢复采集"
     if "token" in tip:
         return "session", "厦航返回请求令牌异常" + detail + "；请检查查询页及登录状态，不能仅据此确认账号已退出"
@@ -246,7 +246,35 @@ async def collect(origin, destination, flight_date, mf_only=True, task_id=None,
                 return await browser_client.shopping(origin, destination, flight_date)
             async with httpx.AsyncClient(timeout=45, follow_redirects=False) as client:
                 return await client.post(URL, headers=headers, json=request_body(origin, destination, flight_date))
-        data = await gate.send(operation, min_delay, max_delay, stopped, progress)
+        try:
+            data = await gate.send(operation, min_delay, max_delay, stopped, progress)
+        except CollectionStopped as exc:
+            # Only explicit authentication failures qualify. Never retry risk,
+            # missing UDS, parser errors or arbitrary network failures as a login.
+            if not (browser_client.enabled() and exc.kind == "session" and "厦航要求重新认证" in str(exc)):
+                raise
+            if stopped and stopped():
+                raise CollectionStopped("已停止；已完成的数据保留", "cancelled")
+            if progress:
+                progress("登录已失效，正在尝试账号密码登录；最多一次，验证成功后继续当前查询")
+            try:
+                login = await browser_client.call("/login", {"manual": False})
+            except Exception:
+                login = {"success": False, "message": "自动登录服务不可用，请进入连接设置检查"}
+            if not login.get("success"):
+                message = login.get("message", "自动登录未成功，请进入连接设置检查")
+                gate.fail(gate.state(), "session", message)
+                raise CollectionStopped(message, "session") from None
+            state = gate.state()
+            state.update(blocked=False, reason="", errorKind="")
+            gate.save(state)
+            # The retry still passes the shared interval, count and stop checks.
+            try:
+                data = await gate.send(operation, min_delay, max_delay, stopped, progress)
+            except CollectionStopped as retry_error:
+                if retry_error.kind == "session":
+                    gate.fail(gate.state(), "session", str(retry_error))
+                raise
         try:
             rows = parse_offers(data, mf_only, flight_date)
         except ResponseFormatError as e:

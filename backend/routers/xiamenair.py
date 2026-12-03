@@ -5,7 +5,7 @@ import io
 from datetime import date, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr
 from sqlalchemy import func
 
 import auth
@@ -354,6 +354,52 @@ async def browser_status(user: User = Depends(auth.require_admin)):
 
 class BrowserModeIn(BaseModel):
     maintenance: bool
+
+
+class AutoLoginConfig(BaseModel):
+    enabled: bool = False
+    account: str = Field(default="", max_length=128)
+    password: SecretStr = SecretStr("")
+    consent: bool = False
+    clear: bool = False
+
+
+@router.post("/browser/login/config")
+async def auto_login_config(body: AutoLoginConfig, user: User = Depends(auth.require_admin)):
+    import browser_client
+    if not browser_client.enabled():
+        raise HTTPException(400, "服务器未启用浏览器模式")
+    if service.gate.lock.locked():
+        raise HTTPException(409, "请先停止任务并等待当前操作结束")
+    async with service.gate.lock:
+        payload = body.model_dump(exclude={"password"})
+        payload["password"] = body.password.get_secret_value()
+        try:
+            data = await browser_client.call("/login/config", payload)
+        except Exception:
+            raise HTTPException(400, "保存失败，请确认账号密码、协议授权及浏览器服务版本；更换账号须填写新密码") from None
+        return {"success": True, "data": data}
+
+
+@router.post("/browser/login")
+async def auto_login_test(user: User = Depends(auth.require_admin)):
+    import browser_client
+    if not browser_client.enabled():
+        raise HTTPException(400, "服务器未启用浏览器模式")
+    if service.gate.lock.locked():
+        raise HTTPException(409, "请先停止任务并等待当前操作结束")
+    async with service.gate.lock:
+        state = service.gate.state()
+        if state.get("cooldownUntil", 0) > service.time.time() and state.get("errorKind") == "risk":
+            raise HTTPException(409, "请先完成官网验证并等待限流冷却结束")
+        try:
+            result = await browser_client.call("/login", {"manual": True})
+        except Exception:
+            raise HTTPException(503, "登录服务不可用，请检查浏览器服务") from None
+        if result.get("success") and state.get("errorKind") == "session":
+            state.update(blocked=False, reason="", errorKind="")
+            service.gate.save(state)
+        return result
 
 
 @router.post("/browser/window/reset")

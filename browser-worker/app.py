@@ -3,12 +3,17 @@ import asyncio
 import os
 import re
 import secrets
+import base64
+import hashlib
+import json
+import time
+from pathlib import Path
 from contextlib import asynccontextmanager
 from datetime import date, timedelta
 from urllib.parse import urlparse, urlencode
 
 from fastapi import Depends, FastAPI, Header, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr
 
 HOME = "https://www.xiamenair.com/zh-cn/"
 SHOPPING_HOST = "csapi-2a.xiamenair.com"
@@ -16,6 +21,182 @@ lock = asyncio.Lock()
 context = None
 maintenance = True  # Restart always requires explicit operator handover.
 last_error = ""
+LOGIN_URL = ("https://ecipuia.xiamenair.com/api/v1/oauth2/authorize?uia_type=st&lang=zh-cn"
+             "&client_id=uiaweb_client&redirect_uri=https%3A%2F%2Fwww.xiamenair.com%2Fzh-cn%2Flogin-success.html")
+
+
+def credentials_path():
+    return Path(os.environ.get("BROWSER_CREDENTIALS_FILE", "/data/autologin.enc"))
+
+
+def credentials_cipher():
+    from cryptography.fernet import Fernet
+    token = os.environ.get("BROWSER_WORKER_TOKEN", "")
+    if not token:
+        raise RuntimeError("Missing worker key")
+    return Fernet(base64.urlsafe_b64encode(hashlib.sha256(token.encode()).digest()))
+
+
+def load_credentials():
+    path = credentials_path()
+    return json.loads(credentials_cipher().decrypt(path.read_bytes())) if path.exists() else {}
+
+
+def store_credentials(value):
+    path = credentials_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(credentials_cipher().encrypt(json.dumps(value).encode()))
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, path)
+
+
+def public_credentials():
+    try:
+        value = load_credentials()
+        account = value.get("account", "")
+        return {"enabled": bool(value.get("enabled")), "configured": bool(value.get("password")),
+                "accountHint": account[:2] + "***" + account[-2:] if len(account) > 4 else "***" if account else "",
+                "needsAttention": bool(value.get("needsAttention"))}
+    except Exception:
+        return {"enabled": False, "configured": False, "needsAttention": True,
+                "message": "自动登录配置无法解密，请重新填写账号密码并保存"}
+
+
+class LoginConfig(BaseModel):
+    enabled: bool = False
+    account: str = Field(default="", max_length=128)
+    password: SecretStr = SecretStr("")
+    consent: bool = False
+    clear: bool = False
+
+
+async def save_login_config(body: LoginConfig):
+    if lock.locked():
+        raise HTTPException(409, "请等待当前操作结束")
+    async with lock:
+        if body.clear:
+            credentials_path().unlink(missing_ok=True)
+            return public_credentials()
+        try:
+            old = load_credentials()
+        except Exception:
+            old = {}
+        account = body.account.strip() or old.get("account", "")
+        password = body.password.get_secret_value()
+        if not password and account == old.get("account"):
+            password = old.get("password", "")
+        if body.enabled and (not account or not password or not body.consent):
+            raise HTTPException(400, "启用前请填写账号密码并确认官网协议及自动登录授权")
+        if len(password) > 512:
+            raise HTTPException(400, "密码长度超出范围")
+        store_credentials({"enabled": body.enabled, "account": account, "password": password,
+                           "consent": body.consent, "needsAttention": False,
+                           "lastAttempt": old.get("lastAttempt", 0)})
+        return public_credentials()
+
+
+def is_login_url(url):
+    parsed = urlparse(url)
+    return parsed.scheme == "https" and parsed.hostname == "ecipuia.xiamenair.com"
+
+
+def is_member_response(response):
+    parsed = urlparse(response.url)
+    return (parsed.scheme == "https" and parsed.hostname in (
+        "csapi.xiamenair.com", "csapi-2a.xiamenair.com", "csapi.xiamenair.cn", "csapi-2a.xiamenair.cn")
+        and parsed.path.endswith("/user/mem/info") and response.status == 200)
+
+
+async def perform_login(page, account, password):
+    """Use the ordinary official form; only a successful member response verifies login."""
+    verified = asyncio.Event()
+    readers = set()
+
+    async def inspect(response):
+        if not is_member_response(response):
+            return
+        try:
+            data = await response.json()
+            result = data.get("result")
+            if data.get("code") == 0 and isinstance(result, dict) and isinstance(result.get("queryFfpStatusDTO"), dict):
+                verified.set()
+        except Exception:
+            pass
+
+    def received(response):
+        job = asyncio.create_task(inspect(response))
+        readers.add(job)
+        job.add_done_callback(readers.discard)
+
+    page.on("response", received)
+    try:
+        async with asyncio.timeout(85):
+            await page.bring_to_front()
+            await page.goto(LOGIN_URL, wait_until="commit", timeout=30000)
+            form = page.get_by_placeholder("请输入白鹭卡号/证件号码/手机号", exact=True)
+            for _ in range(40):
+                if verified.is_set():
+                    return True
+                if is_login_url(page.url) and await form.is_visible():
+                    break
+                await asyncio.sleep(0.5)
+            else:
+                return False
+            await page.get_by_text("会员登录", exact=True).click(timeout=5000)
+            # Recheck trusted origin immediately before filling secrets.
+            if not is_login_url(page.url):
+                return False
+            await form.fill(account, timeout=5000)
+            await page.get_by_placeholder("请输入密码", exact=True).fill(password, timeout=5000)
+            if await page.get_by_placeholder("请输入验证码", exact=True).is_visible():
+                return False
+            await page.locator('input[type="checkbox"]:visible').check(timeout=5000)
+            await page.get_by_role("button", name="登录", exact=True).click(timeout=5000)
+            # Never solve a challenge or submit twice. Leave failures visible in noVNC.
+            await asyncio.wait_for(verified.wait(), timeout=40)
+            return True
+    except Exception:
+        return False  # Never return Playwright errors: these can include filled values.
+    finally:
+        page.remove_listener("response", received)
+        for job in list(readers):
+            job.cancel()
+        if readers:
+            await asyncio.gather(*readers, return_exceptions=True)
+
+
+async def login_once(manual=False):
+    global maintenance, last_error
+    if lock.locked():
+        raise HTTPException(409, "请等待当前操作结束")
+    async with lock:
+        try:
+            value = load_credentials()
+            if not value.get("enabled") or not value.get("consent") or not value.get("password"):
+                return {"success": False, "message": "未启用账号密码自动登录"}
+            if value.get("needsAttention") and not manual:
+                return {"success": False, "message": "上次自动登录未成功，请在连接设置检查后手动测试"}
+            if time.time() - value.get("lastAttempt", 0) < (60 if manual else 900):
+                return {"success": False, "message": "登录尝试间隔不足，请稍后再试或进入远程浏览器处理"}
+            if context is None or not context.pages:
+                return {"success": False, "message": "浏览器尚未就绪"}
+            value.update(lastAttempt=time.time(), needsAttention=True)
+            store_credentials(value)  # Crash/restart must not cause a password retry loop.
+            maintenance = True
+            ok = await perform_login(context.pages[0], value["account"], value["password"])
+            if ok:
+                value["needsAttention"] = False
+                store_credentials(value)
+                maintenance, last_error = False, ""
+                return {"success": True, "message": "官网会员信息验证成功，已交还采集"}
+            last_error = "自动登录未通过验证；请查看远程浏览器，检查密码或完成人工验证码后再恢复"
+        except Exception:
+            maintenance = True
+            last_error = "自动登录配置或浏览器不可用，请检查配置及远程页面"
+        return {"success": False, "message": last_error}
 
 
 def authorized(authorization: str = Header(default="")):
@@ -51,6 +232,16 @@ async def lifespan(app):
 
 
 app = FastAPI(lifespan=lifespan, dependencies=[Depends(authorized)])
+app.post("/login/config")(save_login_config)
+
+
+class LoginRequest(BaseModel):
+    manual: bool = False
+
+
+@app.post("/login")
+async def login(body: LoginRequest):
+    return await login_once(body.manual)
 
 
 async def restore_windows():
@@ -87,7 +278,7 @@ async def reset_window():
 @app.get("/status")
 async def status():
     return {"available": context is not None, "maintenance": maintenance,
-            "busy": lock.locked(), "lastError": last_error}
+            "busy": lock.locked(), "lastError": last_error, "autoLogin": public_credentials()}
 
 
 class Mode(BaseModel):
@@ -184,7 +375,7 @@ async def query(body: Query):
                                    f"官网查询请求已发出但失败（{reason}），请检查服务器到官网的网络"})
 
         async def read(response):
-            if not matches_request(response.request, body) or future.done():
+            if response.request is not sent_request or not matches_request(response.request, body) or future.done():
                 return
             try:
                 data = await response.json()
@@ -205,6 +396,11 @@ async def query(body: Query):
         pattern = "**/offer/api/v3/offer/shopping*"
         before = set(context.pages)
         page = await context.new_page()
+        def navigated(frame):
+            if frame == page.main_frame and is_login_url(frame.url) and not future.done():
+                future.set_result({"error": "authentication", "message": "厦航要求重新认证：查询页已跳转会员登录"})
+
+        page.on("framenavigated", navigated)
         context.on("response", received)
         context.on("requestfailed", failed)
         await context.route(pattern, guard)
@@ -243,6 +439,7 @@ async def query(body: Query):
             last_error = f"浏览器操作失败（{type(exc).__name__}），请进入维护模式检查"
             return {"error": "browser", "message": last_error}
         finally:
+            page.remove_listener("framenavigated", navigated)
             context.remove_listener("response", received)
             context.remove_listener("requestfailed", failed)
             await context.unroute(pattern, guard)

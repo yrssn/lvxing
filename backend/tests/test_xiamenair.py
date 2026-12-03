@@ -178,6 +178,62 @@ class GateTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DatabaseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_login_retry_preserves_real_gate_count_and_spacing(self):
+        clock = Clock()
+        actual_gate = service.RequestGate(clock=lambda: clock.now, sleep=clock.sleep, uniform=lambda a, b: a)
+        sent = []
+        async def shopping(*args):
+            sent.append(clock.now)
+            return httpx.Response(401, json={'code': 1001}) if len(sent) == 1 else httpx.Response(200, json=FIXTURE)
+        with patch.object(service, 'gate', actual_gate), patch('browser_client.enabled', return_value=True), \
+             patch('browser_client.shopping', shopping), patch('browser_client.call', AsyncMock(return_value={'success': True})):
+            await service.collect('SHA', 'MEL', date(2026, 11, 25))
+            self.assertEqual(actual_gate.state()['count'], 2)
+            self.assertGreaterEqual(sent[1] - sent[0], 90)
+            self.assertFalse(actual_gate.state()['blocked'])
+
+    async def test_auto_login_recovers_once_and_retries_through_gate(self):
+        fake_gate = service.RequestGate()
+        fake_gate.send = AsyncMock(side_effect=[service.CollectionStopped('厦航要求重新认证', 'session'), FIXTURE])
+        with patch.object(service, 'gate', fake_gate), patch('browser_client.enabled', return_value=True), \
+             patch('browser_client.call', AsyncMock(return_value={'success': True})) as login:
+            result = await service.collect('SHA', 'MEL', date(2026, 11, 25))
+            self.assertGreater(result['rowCount'], 0)
+            self.assertEqual(fake_gate.send.await_count, 2)
+            login.assert_awaited_once_with('/login', {'manual': False})
+
+    async def test_auto_login_never_retries_risk_uds_or_repeated_auth_failure(self):
+        for message, kind, expected_login in [('限流', 'risk', 0), ('uds 缺失', 'session', 0), ('厦航要求重新认证', 'session', 1)]:
+            fake_gate = service.RequestGate()
+            fake_gate.send = AsyncMock(side_effect=service.CollectionStopped(message, kind))
+            with patch.object(service, 'gate', fake_gate), patch('browser_client.enabled', return_value=True), \
+                 patch('browser_client.call', AsyncMock(return_value={'success': True})) as login:
+                with self.assertRaises(service.CollectionStopped):
+                    await service.collect('SHA', 'MEL', date(2026, 11, 25))
+                self.assertEqual(login.await_count, expected_login)
+                self.assertEqual(fake_gate.send.await_count, expected_login + 1)
+
+    async def test_login_settings_require_admin_and_do_not_echo_password(self):
+        with patch('browser_client.enabled', return_value=True), \
+             patch('browser_client.call', AsyncMock(return_value={'configured': True})) as transport:
+            response = self.client.post('/api/xiamenair/browser/login/config', json={
+                'enabled': True, 'account': 'example-user', 'password': 'secret-test', 'consent': True})
+            self.assertEqual(response.status_code, 200)
+            self.assertNotIn('secret-test', response.text)
+            self.assertEqual(transport.call_args.args[1]['password'], 'secret-test')
+            self.app.dependency_overrides.pop(auth.require_admin)
+            self.app.dependency_overrides[auth.get_current_user] = lambda: User(id=2, username='viewer', is_admin=0)
+            self.assertEqual(self.client.post('/api/xiamenair/browser/login/config', json={}).status_code, 403)
+            self.assertEqual(self.client.post('/api/xiamenair/browser/login').status_code, 403)
+
+    async def test_manual_login_does_not_bypass_risk_cooldown(self):
+        state = service.gate.state()
+        state.update(errorKind='risk', cooldownUntil=service.time.time() + 3600)
+        service.gate.save(state)
+        with patch('browser_client.enabled', return_value=True), patch('browser_client.call', AsyncMock()) as login:
+            self.assertEqual(self.client.post('/api/xiamenair/browser/login').status_code, 409)
+            login.assert_not_awaited()
+
     async def test_recover_clears_schema_error_preserves_count_and_interval(self):
         import browser_client
         state=service.gate.state()

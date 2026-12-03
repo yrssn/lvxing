@@ -1,7 +1,7 @@
 <script setup>
 import { onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { apiXiamenSaveSettings, apiXiamenBrowser, apiXiamenBrowserMode, apiXiamenRecover, apiXiamenResetWindow } from '../api'
+import { apiXiamenSaveSettings, apiXiamenBrowser, apiXiamenBrowserMode, apiXiamenRecover, apiXiamenResetWindow, apiXiamenLoginConfig, apiXiamenLoginTest } from '../api'
 import { isAdmin } from '../composables/auth'
 defineProps({ state: { type: Object, default: () => ({}) } })
 const emit = defineEmits(['saved'])
@@ -9,6 +9,27 @@ const form = reactive({ cookie: '', uds: '' })
 const saving = ref(false), browser = ref({}), browserBusy = ref(false)
 const recovering = ref(false)
 const recoveryMessage = ref('')
+const loginForm = reactive({ enabled: false, account: '', password: '', consent: false })
+const loginMessage = ref('')
+async function saveLogin(clear = false) {
+  browserBusy.value = true; loginMessage.value = ''
+  try {
+    await apiXiamenLoginConfig({ ...loginForm, clear })
+    loginForm.account = ''; loginForm.password = ''; loginForm.consent = false
+    await refreshBrowser()
+    ElMessage.success(clear ? '已删除保存的账号密码' : '已保存，请点击测试自动登录验证')
+  } catch (e) { ElMessage.error(e.message) }
+  finally { browserBusy.value = false }
+}
+async function testLogin() {
+  browserBusy.value = true; loginMessage.value = '正在登录并验证，请稍候…'
+  try {
+    const result = await apiXiamenLoginTest()
+    loginMessage.value = result.message
+    await refreshBrowser(); emit('saved')
+  } catch (e) { loginMessage.value = e.message }
+  finally { browserBusy.value = false }
+}
 async function resetWindow() {
   browserBusy.value = true
   try { ElMessage.success((await apiXiamenResetWindow()).message) }
@@ -27,7 +48,10 @@ async function recover() {
 }
 async function refreshBrowser() {
   if (!isAdmin()) return
-  try { browser.value = (await apiXiamenBrowser()).data } catch (e) { ElMessage.error(e.message) }
+  try {
+    browser.value = (await apiXiamenBrowser()).data
+    loginForm.enabled = !!browser.value.autoLogin?.enabled
+  } catch (e) { ElMessage.error(e.message) }
 }
 async function browserMode(maintenance) {
   browserBusy.value = true
@@ -71,6 +95,27 @@ async function save() {
         <el-button :disabled="state.busy || browserBusy || !browser.available" @click="resetWindow">重置浏览器窗口</el-button>
       </div>
       <p class="hint">远程浏览器默认只在服务器 127.0.0.1:6080 开放；连接方式见仓库 docs/server-browser.md。登录后需手动恢复已停用的定时任务。</p>
+      <el-form v-if="isAdmin()" label-position="top" style="margin-top:24px" @submit.prevent="saveLogin()">
+        <h3>账号密码自动登录</h3>
+        <p class="hint">明确登录失效时自动尝试一次，验证成功后继续当前任务。遇到验证码、密码错误或登录失败会暂停，需进入远程浏览器处理。每次自动登录至少间隔 15 分钟。</p>
+        <el-form-item label="启用自动登录"><el-switch v-model="loginForm.enabled" :disabled="browserBusy" /></el-form-item>
+        <el-form-item label="白鹭卡号 / 证件号码 / 手机号">
+          <el-input v-model="loginForm.account" autocomplete="off" :placeholder="browser.autoLogin?.configured ? `已保存 ${browser.autoLogin.accountHint}；留空保留` : '填写会员登录账号'" />
+        </el-form-item>
+        <el-form-item label="会员登录密码">
+          <el-input v-model="loginForm.password" type="password" show-password autocomplete="new-password" :placeholder="browser.autoLogin?.configured ? '已保存；留空保留，修改账号时须重新填写' : '填写密码'" />
+        </el-form-item>
+        <el-form-item>
+          <el-checkbox v-model="loginForm.consent">我已阅读并同意官网会员手册和隐私通知，授权使用此账号自动登录</el-checkbox>
+          <p class="hint"><a href="https://ffp.xiamenair.com/zh-cn/handbook" target="_blank" rel="noopener noreferrer">会员手册</a> · <a href="https://www.xiamenair.com/brandnew_CN/travel-transport-clause.html" target="_blank" rel="noopener noreferrer">隐私通知</a></p>
+        </el-form-item>
+        <el-button type="primary" :disabled="state.busy || browserBusy || !browser.available" @click="saveLogin()">保存自动登录设置</el-button>
+        <el-button :disabled="state.busy || browserBusy || !browser.autoLogin?.enabled" @click="testLogin">测试自动登录</el-button>
+        <el-button type="danger" plain :disabled="state.busy || browserBusy" @click="saveLogin(true)">删除已保存账号密码</el-button>
+        <p class="hint">密码加密保存，不回显。测试成功后可到任务页执行一次，已有任务仍需自行启用。</p>
+        <el-alert v-if="browser.autoLogin?.needsAttention" title="自动登录需要检查，请确认配置或在远程浏览器完成验证后测试" type="warning" :closable="false" />
+        <el-alert v-if="loginMessage" :title="loginMessage" type="info" :closable="false" />
+      </el-form>
     </div>
     <template v-else>
     <el-alert :type="state.configured ? 'success' : 'warning'" :closable="false" show-icon
