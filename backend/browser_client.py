@@ -5,6 +5,8 @@ import httpx
 
 def enabled():
     import local_browser
+    if local_browser.config().get("mode") == "miniapp":
+        return False
     if local_browser.selected():
         return True
     return os.getenv("XIAMEN_COLLECTOR", "http") == "browser"

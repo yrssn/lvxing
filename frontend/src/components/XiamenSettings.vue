@@ -3,6 +3,7 @@
 import { onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import XiamenConnection from './XiamenConnection.vue'
+import XiamenMiniapp from './XiamenMiniapp.vue'
 import { apiLocalBrowserSettings, apiLocalBrowserPair, apiLocalBrowserMode } from '../api'
 import { isAdmin } from '../composables/auth'
 const props = defineProps({ state: { type: Object, default: () => ({}) } })
@@ -38,7 +39,7 @@ async function activate(mode) {
   try {
     await apiLocalBrowserMode(mode)
     await refresh(); emit('saved')
-    ElMessage.success('已切换采集端，请检查登录状态后执行任务')
+    ElMessage.success('已切换采集端，请先试查再执行任务')
   } catch (e) { ElMessage.error(e.message) }
   finally { busy.value = false }
 }
@@ -67,6 +68,14 @@ onUnmounted(() => clearInterval(timer))
       </template>
       <XiamenConnection v-if="connection.mode === endpoint && tab === endpoint && (loaded || !isAdmin())" :key="endpoint" :endpoint="endpoint" :state="state" @saved="emit('saved')" />
       <p v-else class="brief">启用后可管理此端的登录及浏览器；原有任务和数据保留。</p>
+    </el-tab-pane>
+    <el-tab-pane name="miniapp" label="小程序采集（试验）">
+      <div class="connection-bar">
+        <el-tag :type="connection.mode === 'miniapp' ? 'success' : 'info'">{{ connection.mode === 'miniapp' ? '当前采集端' : '未启用' }}</el-tag>
+        <el-button v-if="isAdmin() && connection.mode !== 'miniapp'" type="primary" :loading="busy" :disabled="!loaded || state.busy || state.loginBusy" @click="activate('miniapp')">启用小程序采集</el-button>
+      </div>
+      <XiamenMiniapp v-if="isAdmin() && tab === 'miniapp'" :active="connection.mode === 'miniapp'" :state="state" @saved="refresh(); emit('saved')" />
+      <p v-else-if="!isAdmin()" class="brief">请联系管理员配置小程序凭据。</p>
     </el-tab-pane>
   </el-tabs>
 </template>

@@ -8,6 +8,7 @@ from email.utils import parsedate_to_datetime
 
 import httpx
 import browser_client
+import miniapp
 
 from models import AppSetting, XiamenOffer, XiamenQuery
 from xiamen_parser import ResponseFormatError, parse_offers
@@ -77,12 +78,18 @@ def response_error(response, data):
     safe_code = str(code) if isinstance(code, int) or (isinstance(code, str) and code.isdigit() and len(code) < 12) else "未知"
     detail = f"（HTTP {response.status_code}，业务码 {safe_code}）"
     if "uds-empty" in tip:
+        if miniapp.selected():
+            return "session", "小程序请求凭据 uds 缺失" + detail + "；请更新同一次抓包的完整凭据"
         return "session", ("厦航拒绝查询：请求凭据 uds 缺失" + detail +
             ("；不等同于账号退出，请检查远程查询页，处理后点击清除错误并恢复" if browser_client.enabled()
              else "；请更新同一次查询的 Cookie 和 uds"))
     if response.status_code == 401 or code == 1001 or (response.status_code == 400 and code == 1003) or "登录" in tip:
+        if miniapp.selected():
+            return "session", "小程序凭据需要重新认证" + detail + "；请在小程序正常登录并重新抓包，更新完整凭据后恢复采集"
         return "session", "厦航要求重新认证" + detail + "；请检查登录状态，完成登录后恢复采集"
     if "token" in tip:
+        if miniapp.selected():
+            return "session", "小程序请求令牌异常" + detail + "；请更新同一次抓包的完整凭据后恢复采集"
         return "session", "厦航返回请求令牌异常" + detail + "；请检查查询页及登录状态，不能仅据此确认账号已退出"
     if code == 956100:
         return "risk", "厦航返回限流或验证要求，本次采集已停止并进入冷却"
@@ -193,10 +200,10 @@ def public_settings():
     import local_browser
     session, state = read_setting(SESSION_KEY), gate.state()
     return {
-        "configured": browser_client.enabled() or bool(session.get("cookie") and session.get("uds")),
-        "collector": "browser" if browser_client.enabled() else "http",
-        "browserEndpoint": "local" if local_browser.selected() else "server",
-        "updatedAt": session.get("updatedAt", ""), "dailyLimit": None,
+        "configured": miniapp.configured() if miniapp.selected() else browser_client.enabled() or bool(session.get("cookie") and session.get("uds")),
+        "collector": "miniapp" if miniapp.selected() else "browser" if browser_client.enabled() else "http",
+        "browserEndpoint": local_browser.config().get("mode", "server"),
+        "updatedAt": (read_setting(miniapp.KEY) if miniapp.selected() else session).get("updatedAt", ""), "dailyLimit": None,
         "todayCount": state.get("count", 0), "blocked": bool(state.get("blocked")),
         "reason": state.get("reason", ""), "busy": gate.lock.locked(), "loginBusy": manual_login_active,
         "cooldownUntil": datetime.fromtimestamp(state["cooldownUntil"], CN_TZ).isoformat() if state.get("cooldownUntil", 0) > time.time() else "",
@@ -229,14 +236,19 @@ async def collect(origin, destination, flight_date, mf_only=True, task_id=None,
     async with gate.lock:
         if stopped and stopped():
             raise CollectionStopped("已停止；已完成的数据保留", "cancelled")
+        use_miniapp = miniapp.selected()
         with SessionLocal() as db:
             recent = db.query(XiamenQuery).filter_by(dpt=origin, arr=destination, flight_date=flight_date,
-                                                    mf_only=int(mf_only)).order_by(XiamenQuery.id.desc()).first()
+                                                    mf_only=int(mf_only)).filter(
+                XiamenQuery.source.in_(("mini_task", "mini_man") if use_miniapp else ("task", "manual"))
+            ).order_by(XiamenQuery.id.desc()).first()
             if recent and recent.created_at >= now_cn() - timedelta(minutes=10):
                 rows = [r.payload for r in db.query(XiamenOffer).filter_by(query_id=recent.id).all()]
                 return query_result(recent, rows, True)
         session = read_setting(SESSION_KEY)
-        if not browser_client.enabled() and (not session.get("cookie") or not session.get("uds")):
+        if use_miniapp and not miniapp.configured():
+            raise CollectionStopped("请先保存小程序采集凭据", "session")
+        if not use_miniapp and not browser_client.enabled() and (not session.get("cookie") or not session.get("uds")):
             raise CollectionStopped("请先配置厦航 Cookie 和 uds", "session")
         headers = {"Accept": "application/json, text/plain, */*", "Accept-Language": "zh-CN",
                    "Origin": "https://www.xiamenair.com", "Referer": "https://www.xiamenair.com/",
@@ -245,6 +257,8 @@ async def collect(origin, destination, flight_date, mf_only=True, task_id=None,
                    "Cookie": session.get("cookie", ""), "uds": session.get("uds", ""),
                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"}
         async def operation():
+            if use_miniapp:
+                return await miniapp.shopping(origin, destination, flight_date)
             if browser_client.enabled():
                 return await browser_client.shopping(origin, destination, flight_date)
             async with httpx.AsyncClient(timeout=45, follow_redirects=False) as client:
@@ -285,7 +299,7 @@ async def collect(origin, destination, flight_date, mf_only=True, task_id=None,
             raise CollectionStopped(str(e), "schema") from e
         with SessionLocal() as db:
             query = XiamenQuery(dpt=origin, arr=destination, flight_date=flight_date, task_id=task_id,
-                                mf_only=int(mf_only), source="task" if task_id else "manual",
+                                mf_only=int(mf_only), source=("mini_task" if task_id else "mini_man") if use_miniapp else ("task" if task_id else "manual"),
                                 row_count=len(rows), created_at=now_cn())
             db.add(query)
             db.flush()

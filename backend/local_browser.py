@@ -62,10 +62,14 @@ class Mode(BaseModel):
 async def mode(body: Mode, user=Depends(auth.require_admin)):
     from xiamenair import write_setting
     idle()
-    if body.mode not in ("local", "server"):
+    if body.mode not in ("local", "server", "miniapp"):
         raise HTTPException(400, "无效采集端")
     if body.mode == "local" and not online():
         raise HTTPException(409, "请先启动本地采集端")
+    if body.mode == "miniapp":
+        import miniapp
+        if not miniapp.configured():
+            raise HTTPException(409, "请先保存小程序凭据")
     cfg = config()
     cfg["mode"] = body.mode
     write_setting(KEY, cfg)

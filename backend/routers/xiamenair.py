@@ -563,7 +563,7 @@ async def recover(user: User = Depends(auth.require_admin)):
             except Exception:
                 raise HTTPException(503, "浏览器服务未就绪，未清除错误；请检查服务并完成登录后重试")
         elif not service.public_settings()["configured"]:
-            raise HTTPException(409, "请先保存有效的 Cookie 和 uds，再恢复")
+            raise HTTPException(409, "请先保存当前采集端的有效凭据，再恢复")
         state.update(blocked=False, cooldownUntil=0, reason="", errorKind="")
         service.gate.save(state)
         return {"success": True, "message": "已清除错误并恢复查询；请执行一次验证。定时任务需自行启用，已有数据及今日计数保留。"}
