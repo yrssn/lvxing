@@ -1,0 +1,57 @@
+{
+  "variable": [
+    {
+      "type": "string",
+      "value": "",
+      "description": "填写项目服务地址，包含 http:// 或 https://，末尾不加斜杠",
+      "key": "baseUrl"
+    },
+    {
+      "type": "string",
+      "value": "",
+      "description": "填写接口路径，以 / 开头",
+      "key": "path"
+    }
+  ],
+  "info": {
+    "description": "通用模板：导入后填写集合变量 baseUrl 和 path。GET、POST 请求均为模板，尚未配置真实业务接口。提供的演示项目.cmd 仅调用 scripts/demo.ps1，没有接口定义。",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+    "name": "演示项目 - 接口模板"
+  },
+  "item": [
+    {
+      "response": [],
+      "request": {
+        "url": "{{baseUrl}}{{path}}",
+        "header": [],
+        "method": "GET",
+        "description": "先填写集合变量，再根据接口文档添加 Query Params 和认证。"
+      },
+      "name": "GET 请求模板"
+    },
+    {
+      "response": [],
+      "request": {
+        "url": "{{baseUrl}}{{path}}",
+        "header": [
+          {
+            "value": "application/json",
+            "key": "Content-Type"
+          }
+        ],
+        "method": "POST",
+        "description": "先填写集合变量，将 Body 中的空对象替换成实际请求参数，并按项目要求配置认证。",
+        "body": {
+          "mode": "raw",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          },
+          "raw": "{}"
+        }
+      },
+      "name": "POST JSON 请求模板"
+    }
+  ]
+}

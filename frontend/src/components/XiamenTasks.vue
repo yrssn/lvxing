@@ -3,10 +3,12 @@ import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { apiXiamenTasks, apiXiamenTaskCreate, apiXiamenTaskUpdate, apiXiamenTaskRun, apiXiamenTaskStop, apiXiamenTaskToggle, apiXiamenTaskDelete, apiXiamenTaskLogs, apiXiamenTaskRestart, apiXiamenTaskLogDelete } from '../api'
 import RouteSelect from './RouteSelect.vue'
+import { apiXiamenLogPreview, apiXiamenLogExecute } from '../api'
 const props = defineProps({ routes: { type: Array, default: () => [] } })
 const emit = defineEmits(['refresh'])
 const tasks = ref([]), loading = ref(false), saving = ref(false), dialog = ref(false)
 const logs = ref([]), logTask = ref(null), drawer = ref(false)
+const logPage = ref(1), logTotal = ref(0)
 const operating = ref(false)
 const names = { idle: '空闲', queued: '排队中', running: '采集中', stopping: '正在停止', success: '完成', blocked: '已暂停', cancelled: '已停止', interrupted: '已中断', failed: '失败' }
 const active = (t) => ['queued', 'running', 'stopping'].includes(t.status)
@@ -75,9 +77,26 @@ async function deleteLog(row) {
   } catch (e) { if (e !== 'cancel' && e !== 'close') ElMessage.error(e.message || '删除失败') }
   finally { operating.value = false }
 }
+async function executeLog(row, kind) {
+  if (operating.value) return
+  operating.value = true
+  try {
+    const taskId = logTask.value.id
+    const { data } = await apiXiamenLogPreview(taskId, row.id, kind)
+    if (!data.remaining) return ElMessage.info('此记录没有待完成查询，可以选择重新执行此记录')
+    const scope = `${data.routes.map(r => r.dpt + '→' + r.arr).join('、')}；${data.dates[0]} 至 ${data.dates[data.dates.length - 1]}`
+    const note = data.legacy ? '旧记录未保存完整参数：按当前任务配置及原执行日期恢复，不能保证未记录部分与当时完全相同。' : '使用该记录保存的参数，不改变当前任务配置。'
+    await ElMessageBox.confirm(`选中：${row.startedAt.replace('T', ' ')}（#${row.id}）。${scope}。${note} 本次待查询 ${data.remaining} 项，保留已完成 ${data.total - data.remaining} 项。将生成新记录，原记录保留；有效缓存仍可复用。`, kind === 'resume' ? '从此记录继续' : '重新执行此记录', { type: 'warning', confirmButtonText: '确认执行' })
+    const result = await apiXiamenLogExecute(taskId, row.id, { action: kind, allowLegacy: data.legacy })
+    ElMessage.success(result.message)
+    await load(); await showLogs(logTask.value); emit('refresh')
+  } catch (e) { if (e !== 'cancel' && e !== 'close') ElMessage.error(e.message || '执行失败') }
+  finally { operating.value = false }
+}
 async function showLogs(task) {
+  if (!drawer.value || logTask.value?.id !== task.id) logPage.value = 1
   logTask.value = task; drawer.value = true
-  try { logs.value = (await apiXiamenTaskLogs(task.id)).data }
+  try { const result = await apiXiamenTaskLogs(task.id, logPage.value); logs.value = result.data; logTotal.value = result.total }
   catch (e) { ElMessage.error(e.message) }
 }
 let timer
@@ -87,7 +106,7 @@ onMounted(() => {
     if (document.hidden) return
     await load(true)
     if (drawer.value && logTask.value) {
-      try { logs.value = (await apiXiamenTaskLogs(logTask.value.id)).data } catch { /* 下次刷新恢复 */ }
+      try { const result = await apiXiamenTaskLogs(logTask.value.id, logPage.value); logs.value = result.data; logTotal.value = result.total } catch { /* 下次刷新恢复 */ }
     }
   }, 5000)
 })
@@ -131,7 +150,7 @@ onUnmounted(() => clearInterval(timer))
   <el-drawer v-model="drawer" :title="`${logTask?.name || ''} · 进度与日志`" size="75%">
     <div v-if="logTask" class="toolbar">
       <div>
-        <el-button type="success" :disabled="operating || active(logTask)" @click="action(logTask, 'run')">继续执行</el-button>
+        <el-button type="success" :disabled="operating || active(logTask)" @click="action(logTask, 'run')">自动续跑最近记录</el-button>
         <el-button type="warning" :loading="operating" @click="action(logTask, 'restart')">重新执行当前任务</el-button>
         <el-button v-if="active(logTask)" :disabled="operating" @click="action(logTask, 'stop')">停止任务</el-button>
         <el-button type="danger" plain :disabled="operating" @click="action(logTask, 'delete')">删除任务</el-button>
@@ -141,13 +160,21 @@ onUnmounted(() => clearInterval(timer))
     <el-table :data="logs" border>
       <el-table-column type="expand"><template #default="{ row }"><el-table :data="row.detail" size="small"><el-table-column label="航线"><template #default="{ row: d }">{{ d.dpt }}→{{ d.arr }}</template></el-table-column><el-table-column prop="flightDate" label="日期" /><el-table-column prop="rowCount" label="优惠数" /><el-table-column label="来源"><template #default="{ row: d }">{{ d.cached ? '10 分钟缓存' : '查询' }}</template></el-table-column><el-table-column prop="error" label="停止原因" min-width="220" /></el-table></template></el-table-column>
       <el-table-column label="开始时间" width="165"><template #default="{ row }">{{ row.startedAt.replace('T',' ') }}</template></el-table-column>
-      <el-table-column label="触发" width="90"><template #default="{ row }">{{ row.trigger === 'restart' ? '重新执行' : row.trigger === 'manual' ? '手动' : '定时' }}</template></el-table-column>
+      <el-table-column label="触发" width="100"><template #default="{ row }">{{ ({restart:'重新执行',manual:'手动',schedule:'定时',resume_log:'指定续跑',rerun_log:'指定重跑'})[row.trigger] || row.trigger }}</template></el-table-column>
       <el-table-column label="状态" width="95"><template #default="{ row }">{{ names[row.status] || row.status }}</template></el-table-column>
       <el-table-column label="进度" width="90"><template #default="{ row }">{{ row.completed }}/{{ row.total }}</template></el-table-column>
       <el-table-column prop="offerCount" label="优惠数" width="80" />
       <el-table-column prop="message" label="当前进度 / 原因" min-width="220" />
-      <el-table-column label="操作" width="115" fixed="right"><template #default="{ row }"><el-button link type="danger" :disabled="operating || active(row) || (logTask && active(logTask))" @click="deleteLog(row)">删除记录</el-button></template></el-table-column>
+      <el-table-column label="操作" width="240" fixed="right"><template #default="{ row }">
+        <template v-if="!active(row)">
+          <el-button link type="success" :disabled="operating || active(logTask) || row.completed >= row.total" @click="executeLog(row, 'resume')">从此记录继续</el-button>
+          <el-button link type="warning" :disabled="operating || active(logTask)" @click="executeLog(row, 'restart')">重新执行此记录</el-button>
+        </template>
+        <el-button v-else link type="warning" :disabled="operating || row.status === 'stopping'" @click="action(logTask, 'stop')">停止本次</el-button>
+        <el-button link type="danger" :disabled="operating || active(row) || (logTask && active(logTask))" @click="deleteLog(row)">删除记录</el-button>
+      </template></el-table-column>
     </el-table>
+    <el-pagination v-model:current-page="logPage" :page-size="50" :total="logTotal" layout="total, prev, pager, next" style="margin-top:16px" @current-change="showLogs(logTask)" />
   </el-drawer>
 </template>
 <style scoped>.toolbar{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px}.hint{font-size:12px;color:#606266;line-height:1.7;margin:6px 0 0;width:100%}.inline{display:flex;align-items:center;gap:8px;flex-wrap:wrap}</style>

@@ -1,4 +1,4 @@
-param([string]$Python = "python", [string]$BrowserPath = "")
+param([string]$Python = "python", [string]$BrowserPath = "", [switch]$ShowBrowser)
 $ErrorActionPreference = "Stop"
 $workerDir = Join-Path $PSScriptRoot "browser-worker"
 $venvDir = Join-Path $workerDir ".venv"
@@ -33,4 +33,6 @@ if ($BrowserPath) {
     & $localPython -m playwright install chromium
     if ($LASTEXITCODE -ne 0) { throw "Failed to install Chromium." }
 }
+$env:BROWSER_HEADLESS = if ($ShowBrowser) { "0" } else { "1" }
+Write-Host $(if ($ShowBrowser) { "Browser window enabled for manual login." } else { "Background browser enabled. Use -ShowBrowser for manual login." })
 & $localPython (Join-Path $workerDir "local_client.py")

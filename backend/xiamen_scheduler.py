@@ -1,9 +1,11 @@
 """独立厦航任务队列，既不调用也不改变九旅行的调度器。"""
 import asyncio
+import json
+import copy
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
-from models import XiamenTask, XiamenTaskLog
+from models import AppSetting, XiamenQuery, XiamenTask, XiamenTaskLog
 import xiamenair
 
 _loop_task = None
@@ -40,7 +42,44 @@ def stop_requested(task_id):
         return not task or bool(task.stop_requested)
 
 
-def enqueue(task_id, trigger="manual", controlled=False):
+def scope_key(log_id):
+    return f"xiamen_log_scope_{log_id}"
+
+
+def task_scope(task, today=None):
+    return {"routes": copy.deepcopy(task.routes), "dates": [str(d) for d in task_dates(task, today)],
+            "mfOnly": bool(task.mf_only), "minDelaySec": task.min_delay_sec, "maxDelaySec": task.max_delay_sec}
+
+
+def selected_execution(db, task, log, action):
+    if log.status in ACTIVE:
+        raise xiamenair.CollectionStopped("此记录仍在执行，请先停止并等待结束", "busy")
+    row = db.query(AppSetting).filter_by(setting_key=scope_key(log.id)).first()
+    legacy = row is None
+    scope = json.loads(row.setting_value) if row else task_scope(task, log.started_at.date())
+    keys = {(r['dpt'], r['arr'], d) for r in scope['routes'] for d in scope['dates']}
+    if legacy and (len(keys) != log.total or any(
+            (d.get('dpt'), d.get('arr'), d.get('flightDate')) not in keys for d in log.detail or [])):
+        raise xiamenair.CollectionStopped("旧记录未保存完整参数，且与当前任务不匹配；请用任务的重新执行功能", "configuration")
+    today = xiamenair.now_cn().date()
+    scope['dates'] = [d for d in scope['dates'] if today <= date.fromisoformat(d) <= today + timedelta(days=90)]
+    keys = {(r['dpt'], r['arr'], d) for r in scope['routes'] for d in scope['dates']}
+    if not keys:
+        raise xiamenair.CollectionStopped("此记录的航班日期已过期，没有可执行的查询", "configuration")
+    resumed = []
+    if action == 'resume':
+        seen = set()
+        for item in log.detail or []:
+            key = (item.get('dpt'), item.get('arr'), item.get('flightDate'))
+            snapshot = db.get(XiamenQuery, item['queryId']) if item.get('queryId') else None
+            if (key in keys and key not in seen and snapshot and bool(snapshot.mf_only) == scope['mfOnly']
+                    and (snapshot.dpt, snapshot.arr, str(snapshot.flight_date)) == key):
+                resumed.append(copy.deepcopy(item)); seen.add(key)
+    return dict(scope, resumed=resumed, sourceLogId=log.id, legacy=legacy,
+                total=len(keys), remaining=len(keys) - len(resumed))
+
+
+def enqueue(task_id, trigger="manual", controlled=False, execution=None):
     from db import SessionLocal
     if task_id in _controls and not controlled:
         return False
@@ -50,7 +89,7 @@ def enqueue(task_id, trigger="manual", controlled=False):
         db.commit()
     if not count:
         return False
-    job = asyncio.create_task(run_task(task_id, trigger))
+    job = asyncio.create_task(run_task(task_id, trigger, execution))
     _jobs[task_id] = job
     def forget(finished):
         if _jobs.get(task_id) is finished:
@@ -87,7 +126,7 @@ async def control_task(task_id):
         _controls.discard(task_id)
 
 
-async def run_task(task_id, trigger):
+async def run_task(task_id, trigger, execution=None):
     from db import SessionLocal
     log_id = None
     status, message, detail = "success", "", []
@@ -102,6 +141,9 @@ async def run_task(task_id, trigger):
         db.add(log)
         db.commit()
         log_id = log.id
+        initial_scope = execution if execution is not None else task_scope(task)
+        db.add(AppSetting(setting_key=scope_key(log_id), setting_value=json.dumps(initial_scope)))
+        db.commit()
 
     def progress(text):
         with SessionLocal() as db:
@@ -122,13 +164,20 @@ async def run_task(task_id, trigger):
                 task.status = "running"
                 task.last_run_at = xiamenair.now_cn()
                 # Resume only the latest incomplete run with exactly the same route/date scope.
-                dates = task_dates(task)
+                config = execution if execution is not None else task_scope(task)
+                dates = [date.fromisoformat(d) for d in config['dates'] if date.fromisoformat(d) >= xiamenair.now_cn().date()]
+                routes = list(config['routes'])
+                mf_only, lo, hi = config['mfOnly'], config['minDelaySec'], config['maxDelaySec']
+                saved_scope = db.query(AppSetting).filter_by(setting_key=scope_key(log_id)).one()
+                saved_scope.setting_value = json.dumps(dict(config, dates=[str(d) for d in dates]))
                 previous = db.query(XiamenTaskLog).filter(
                     XiamenTaskLog.task_id == task_id, XiamenTaskLog.id < log_id
                 ).order_by(XiamenTaskLog.id.desc()).first()
                 resumed = {}
-                scope = {(r["dpt"], r["arr"], str(d)) for d in dates for r in task.routes}
-                if (trigger != "restart" and previous and previous.started_at.date() == xiamenair.now_cn().date()
+                scope = {(r["dpt"], r["arr"], str(d)) for d in dates for r in routes}
+                if execution is not None:
+                    resumed = {(old['dpt'], old['arr'], old['flightDate']): old for old in execution['resumed']}
+                if (execution is None and trigger != "restart" and previous and previous.started_at.date() == xiamenair.now_cn().date()
                         and previous.total == len(scope)
                         and previous.status in ("blocked", "interrupted", "cancelled", "failed")):
                     for old in previous.detail or []:
@@ -138,13 +187,11 @@ async def run_task(task_id, trigger):
                             snapshot = db.get(XiamenQuery, old["queryId"])
                             if snapshot and snapshot.mf_only == task.mf_only:
                                 resumed[key] = old
-                routes = list(task.routes)
                 total = len(routes) * len(dates)
                 log = db.get(XiamenTaskLog, log_id)
                 log.status, log.total = "running", total
                 db.commit()
                 # expire_on_commit=False，复制执行配置后关闭连接。
-                mf_only, lo, hi = bool(task.mf_only), task.min_delay_sec, task.max_delay_sec
             if not dates:
                 message = "固定日期段已结束，任务已自动停用"
                 with SessionLocal() as db:

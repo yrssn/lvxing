@@ -1,4 +1,6 @@
 import { get, post, put, del } from './request'
+export const apiXiamenLogPreview = (task, log, action) => get(`/api/xiamenair/tasks/${task}/logs/${log}/execution?action=${action}`)
+export const apiXiamenLogExecute = (task, log, data) => post(`/api/xiamenair/tasks/${task}/logs/${log}/execution`, data)
 export const apiLocalBrowserSettings = () => get('/api/xiamenair/local/settings')
 export const apiLocalBrowserPair = () => post('/api/xiamenair/local/pair', {})
 export const apiLocalBrowserMode = (mode) => post('/api/xiamenair/local/mode', { mode })
@@ -75,7 +77,7 @@ export const apiXiamenTaskLogDelete = (id, logId) => del(`/api/xiamenair/tasks/$
 export const apiXiamenTaskStop = (id) => post(`/api/xiamenair/tasks/${id}/stop`)
 export const apiXiamenTaskToggle = (id, enabled) => post(`/api/xiamenair/tasks/${id}/toggle`, { enabled })
 export const apiXiamenTaskDelete = (id) => del(`/api/xiamenair/tasks/${id}`)
-export const apiXiamenTaskLogs = (id) => get(`/api/xiamenair/tasks/${id}/logs`)
+export const apiXiamenTaskLogs = (id, page = 1) => get(`/api/xiamenair/tasks/${id}/logs?page=${page}`)
 
 export const apiXiamenBrowser = () => get('/api/xiamenair/browser')
 export const apiXiamenRecover = () => post('/api/xiamenair/recover')

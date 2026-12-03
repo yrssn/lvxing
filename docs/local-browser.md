@@ -19,12 +19,12 @@ docker compose -f docker-compose.prod.yml -f docker-compose.browser.yml up -d --
 3. 在本机项目目录运行：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\start-local-browser.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\start-local-browser.ps1 -ShowBrowser
 ```
 
 可以用 `-Python C:\你的环境\python.exe` 指定 Python。首次运行安装独立 Python 环境；自动优先使用已安装的 Chrome，其次 Edge，仅两者均未找到时下载 Chromium。自定义安装位置可用 `-BrowserPath "D:\浏览器目录\chrome.exe"` 指定。程序提示输入服务器首页网址和连接密钥，密钥输入不回显。
 
-使用现有浏览器程序时，仍然打开独立采集窗口并使用本项目的浏览器配置目录，不会接管日常窗口或自动继承日常浏览器的登录状态。首次需在采集窗口登录，后续复用该窗口的配置。
+默认不带 `-ShowBrowser` 时使用无头浏览器，后台查询不弹窗；首次手动登录或图形验证使用上面的可见窗口命令。两种模式使用同一本项目配置目录，不接管日常窗口，不自动继承日常浏览器的登录状态。切换模式前先停止任务并退出旧程序，不能同时运行两份。
 
 4. 网页出现“本机已连接”后，点击“启用本地采集”。在本机弹出的专用浏览器登录，或用网页的“登录厦航”操作。需要短信验证码时仍在网页填写；图形验证在本机浏览器完成。
 5. 手动登录完成后点击“完成登录，交还采集”，再到原任务页执行。任务、数据、导出和请求间隔继续使用原来的逻辑。
@@ -49,3 +49,55 @@ ssh -N -L 18080:127.0.0.1:8080 用户名@服务器IP
 - 要恢复服务器采集，先停止本地执行中的任务，再在“服务器采集”页签点击启用。原服务器账号和登录状态是否有效仍以官网为准。
 
 本机客户端关闭时按 Ctrl+C。程序可能保存登录凭据，请使用自己的 Windows 用户运行。
+
+## 技术架构
+
+本地程序使用 Python 3.11+、Playwright Python 和 httpx。PowerShell 启动器建立独立 venv 并安装固定版本依赖；Playwright 驱动已安装的 Chromium 内核 Chrome/Edge，找不到时安装配套 Chromium。它不是浏览器插件，也不接管用户日常浏览器。
+
+```text
+服务器 Vue 管理页面 → FastAPI 后端 / 原任务调度器
+                         ↓ 本地执行端轮询领取命令
+Windows Python 客户端 → 进程内 FastAPI 浏览器服务 → Playwright → 厦航
+                         ↓ 通过 HTTPS 或 SSH 隧道上传响应
+服务器原有解析器 → MySQL → 数据页面 / 日志 / 导出
+```
+
+### 模块职责
+
+- `start-local-browser.ps1`：创建环境、检测浏览器、设置运行参数、启动客户端。默认设置 `BROWSER_HEADLESS=1`；`-ShowBrowser` 设置为 0。脚本提示使用 ASCII，兼容 Windows PowerShell 5.1。
+- `browser-worker/local_client.py`：获取网址和连接密钥，配置专用 profile，启动浏览器服务生命周期；通过 httpx 与服务器通信。调用进程内服务使用 ASGITransport，不在本机监听 HTTP 端口。
+- `browser-worker/app.py`：复用服务器浏览器的查询、登录、验证码、维护模式逻辑。`launch_persistent_context` 保存专用浏览器会话；`BROWSER_EXECUTABLE_PATH` 指定安装路径。服务器未设置 `BROWSER_HEADLESS` 时仍使用原可见模式。
+- `backend/local_browser.py`：执行端认证、心跳、命令投递、结果回传，以及切换和配对接口。
+- `backend/browser_client.py`：按所选模式分发，服务器模式继续调用原 browser 服务，本地模式经过命令转发。
+- `backend/xiamen_scheduler.py` 和 `backend/xiamenair.py`：继续负责队列、查询节奏、缓存、解析和入库，本地端不直接连接数据库。
+- `XiamenSettings.vue` / `XiamenConnection.vue`：管理执行端、配对及共享登录操作。
+
+### 通信协议和认证
+
+管理接口位于 `/api/xiamenair/local`：管理员通过 `GET /settings` 查看状态、`POST /pair` 生成密钥、`POST /mode` 切换端。普通网页认证仍使用原用户登录机制。
+
+本地端使用 Bearer 连接密钥和 `X-Worker-ID`：`GET /ping` 检查连接，约每秒 `GET /poll` 领取命令，`POST /result/{id}` 回传 HTTP 状态及 JSON 数据。密钥由安全随机数生成，服务器只保存 SHA-256 摘要；重新配对使旧密钥失效。同一时刻仅允许一个有效本地执行端。
+
+命令携带唯一 ID、内部路径和 JSON 请求体。客户端只接受预设路径：状态、维护模式、窗口重置、账号配置、登录、短信验证码、查询，不提供任意命令执行能力。状态查询与长查询可以并行通信，浏览器操作仍受原服务锁限制。
+
+服务器判断在线的有效期约 15 秒。等待一次命令结果最多 110 秒，本机请求服务器的网络超时为 15 秒；原 worker 的查询总等待为 100 秒。查询结果上传最多尝试三次、间隔两秒，只重复上传结果，不重复请求航司。
+
+### 状态、数据和凭据
+
+- `app_setting` 保存模式和配对密钥摘要，服务器重启后选择保留。
+- `browser-worker/.local-browser/connection.json` 保存服务器地址和连接密钥；它是本机敏感配置，不应分享。
+- 同目录 `worker.key` 是本机服务令牌，也是账号加密密钥派生的来源；`autologin.enc` 使用 Fernet 加密保存账号设置。密钥与密文同机，因此不能把它理解为抵御本机账号被攻破的保护。
+- `profile/` 保存专用浏览器数据。后台和可见模式共享这个目录，不能并发打开同一 profile；丢失它可能需要重新登录。
+- 登录和短信操作仍由原有接口验证结果，验证码不写入本地配置；登录成功不自动启用定时任务。
+
+### 故障处理和边界
+
+命令队列和等待结果位于服务器单进程内存中，因此后端必须单 worker。命令领取后不重新投递，防止断线时重复查询。服务重启或结果上传失败时，在途结果可能丢失；本版本不是持久化消息队列，也没有本地结果离线缓存。应检查任务日志后由用户继续或重跑。
+
+本地离线不会自动回退到服务器。长时间休眠、断网、关机后需要恢复程序和隧道，检查状态并恢复任务。启动默认进入维护模式，需要交还采集。HTTPS 直连与 SSH 隧道均可用；程序拒绝公网明文 HTTP，避免明文传输账号配置和连接密钥。
+
+无头模式隐藏浏览器窗口，不是隐藏终端的系统服务，也不是开机自启。仍需要登录 Windows 后保持进程运行。本次没有添加 Windows 服务、托盘或计划任务。无头模式可能与可见模式触发不同的官网验证要求，不能保证免验证码或永久登录；需要人工处理时使用 `-ShowBrowser`。
+
+### 交付和验证
+
+用户操作文档位于项目根目录 `本地采集交付操作说明.md`。回归测试覆盖原 worker、命令转发、单执行端认证和模式切换。上线验收还需在真实服务器完成一次配对、在专用浏览器登录、用小范围任务确认结果入库，再验证后台模式。单元测试通过不等于官网实际采集验证通过。

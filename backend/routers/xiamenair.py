@@ -13,7 +13,7 @@ import auth
 import xiamenair as service
 import xiamen_scheduler as scheduler
 from db import SessionLocal
-from models import QueryParam, User, XiamenOffer, XiamenQuery, XiamenTask, XiamenTaskLog
+from models import AppSetting, QueryParam, User, XiamenOffer, XiamenQuery, XiamenTask, XiamenTaskLog
 
 router = APIRouter(prefix="/api/xiamenair", tags=["xiamenair"])
 
@@ -347,6 +347,45 @@ async def restart_task(task_id: int, user: User = Depends(auth.get_current_user)
         raise HTTPException(409, str(exc)) from None
 
 
+def prepare_log(db, task_id, log_id, action):
+    if action not in ('resume', 'restart'):
+        raise HTTPException(400, "无效操作")
+    task, log = db.get(XiamenTask, task_id), db.get(XiamenTaskLog, log_id)
+    if not task or not log or log.task_id != task_id:
+        raise HTTPException(404, "任务或记录不存在")
+    try:
+        return scheduler.selected_execution(db, task, log, action)
+    except service.CollectionStopped as exc:
+        raise HTTPException(409, str(exc)) from None
+
+
+@router.get("/tasks/{task_id}/logs/{log_id}/execution")
+def preview_log(task_id: int, log_id: int, action: str = 'resume', user: User = Depends(auth.get_current_user)):
+    with SessionLocal() as db:
+        return {"success": True, "data": prepare_log(db, task_id, log_id, action)}
+
+
+class LogExecutionIn(BaseModel):
+    action: str
+    allowLegacy: bool = False
+
+
+@router.post("/tasks/{task_id}/logs/{log_id}/execution")
+async def execute_log(task_id: int, log_id: int, body: LogExecutionIn, user: User = Depends(auth.get_current_user)):
+    with SessionLocal() as db:
+        execution = prepare_log(db, task_id, log_id, body.action)
+        task = db.get(XiamenTask, task_id)
+        if task.status in scheduler.ACTIVE or task_id in scheduler._controls:
+            raise HTTPException(409, "请先停止当前任务，等待结束后再执行选中的记录")
+        if execution['legacy'] and not body.allowLegacy:
+            raise HTTPException(409, "旧记录没有参数快照，请先确认按当前任务配置及原执行日期恢复")
+        if not execution['remaining']:
+            raise HTTPException(409, "此记录没有未完成的查询；如需重查请选择重新执行此记录")
+    if not scheduler.enqueue(task_id, 'resume_log' if body.action == 'resume' else 'rerun_log', execution=execution):
+        raise HTTPException(409, "任务正在执行，请稍后再试")
+    return {"success": True, "message": f"已按记录 #{log_id} 排队，待查询 {execution['remaining']} 项；原记录保留"}
+
+
 @router.delete("/tasks/{task_id}/logs/{log_id}")
 def delete_task_log(task_id: int, log_id: int, user: User = Depends(auth.get_current_user)):
     with SessionLocal() as db:
@@ -357,15 +396,18 @@ def delete_task_log(task_id: int, log_id: int, user: User = Depends(auth.get_cur
         if log.status in scheduler.ACTIVE or (task and task.status in scheduler.ACTIVE):
             raise HTTPException(409, "请先停止此任务，再删除日志")
         db.delete(log)
+        db.query(AppSetting).filter_by(setting_key=scheduler.scope_key(log_id)).delete()
         db.commit()
         return {"success": True, "message": "日志已删除，已采集的优惠数据保留"}
 
 
 @router.get("/tasks/{task_id}/logs")
-def task_logs(task_id: int, user: User = Depends(auth.get_current_user)):
+def task_logs(task_id: int, page: int = Query(1, ge=1), user: User = Depends(auth.get_current_user)):
     with SessionLocal() as db:
-        rows = db.query(XiamenTaskLog).filter_by(task_id=task_id).order_by(XiamenTaskLog.id.desc()).limit(50).all()
-        return {"success": True, "data": [{"id": r.id, "trigger": r.trigger_type, "status": r.status,
+        query = db.query(XiamenTaskLog).filter_by(task_id=task_id)
+        count = query.count()
+        rows = query.order_by(XiamenTaskLog.id.desc()).offset((page - 1) * 50).limit(50).all()
+        return {"success": True, "total": count, "data": [{"id": r.id, "trigger": r.trigger_type, "status": r.status,
             "startedAt": r.started_at.isoformat(), "finishedAt": r.finished_at.isoformat() if r.finished_at else None,
             "total": r.total, "completed": r.completed, "offerCount": r.offer_count, "message": r.message,
             "detail": r.detail or []} for r in rows]}

@@ -61,7 +61,7 @@ async def run():
                         except httpx.HTTPError:
                             await asyncio.sleep(2)
                     print("结果上传失败；本次操作不会自动重复，请检查服务器连接。")
-                print("本地浏览器已启动。在系统的“本地采集”页签启用；Ctrl+C 退出。")
+                print("本地采集端已启动（" + ("后台无窗口" if os.environ.get('BROWSER_HEADLESS') == '1' else "可见窗口") + "）。在系统的“本地采集”页签启用；Ctrl+C 退出。")
                 try:
                     while True:
                         try:

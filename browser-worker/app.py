@@ -301,7 +301,7 @@ async def lifespan(app):
     from playwright.async_api import async_playwright
     async with async_playwright() as pw:
         context = await pw.chromium.launch_persistent_context(
-            os.environ.get("BROWSER_PROFILE", "/data/profile"), headless=False,
+            os.environ.get("BROWSER_PROFILE", "/data/profile"), headless=os.environ.get("BROWSER_HEADLESS", "0") == "1",
             executable_path=os.environ.get("BROWSER_EXECUTABLE_PATH") or None,
             no_viewport=True, locale="zh-CN",
             args=["--window-position=20,20", "--window-size=1360,900"],
@@ -311,7 +311,8 @@ async def lifespan(app):
         # Login/account endpoints remain available in the remote desktop.
         await context.route("**/offer/api/v3/offer/shopping*", lambda route: route.abort())
         page = context.pages[0] if context.pages else await context.new_page()
-        await restore_windows()
+        if os.environ.get("BROWSER_HEADLESS", "0") != "1":
+            await restore_windows()
         try:
             await page.goto(HOME, wait_until="domcontentloaded", timeout=45000)
         except Exception:
