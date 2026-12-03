@@ -1,4 +1,7 @@
 import { get, post, put, del } from './request'
+export const apiLocalBrowserSettings = () => get('/api/xiamenair/local/settings')
+export const apiLocalBrowserPair = () => post('/api/xiamenair/local/pair', {})
+export const apiLocalBrowserMode = (mode) => post('/api/xiamenair/local/mode', { mode })
 
 /* ---------- 认证 ---------- */
 export const apiLogin = (username, password) => post('/api/auth/login', { username, password })

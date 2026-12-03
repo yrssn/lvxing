@@ -16,6 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 import db
 from routers import auth, data, history, params, scrape, settings, tasks, users, xiamenair
 import xiamen_scheduler
+import local_browser
 from scheduler import scheduler_start, scheduler_stop
 
 
@@ -40,6 +41,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="九旅比价爬虫", lifespan=lifespan)
+app.include_router(local_browser.router)
 
 app.add_middleware(
     CORSMiddleware,

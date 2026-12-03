@@ -4,10 +4,16 @@ import httpx
 
 
 def enabled():
+    import local_browser
+    if local_browser.selected():
+        return True
     return os.getenv("XIAMEN_COLLECTOR", "http") == "browser"
 
 
 async def call(path, body=None):
+    import local_browser
+    if local_browser.selected():
+        return await local_browser.call(path, body)
     token = os.getenv("BROWSER_WORKER_TOKEN", "")
     if not token:
         raise RuntimeError("BROWSER_WORKER_TOKEN is missing")

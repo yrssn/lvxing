@@ -379,8 +379,9 @@ async def browser_status(user: User = Depends(auth.require_admin)):
     try:
         return {"success": True, "data": dict(await browser_client.call("/status"), enabled=True)}
     except Exception:
+        import local_browser
         return {"success": True, "data": {"enabled": True, "available": False,
-                "lastError": "浏览器服务无法连接，请检查容器状态"}}
+                "lastError": "本地采集端无法连接，请检查本机采集程序" if local_browser.selected() else "浏览器服务无法连接，请检查容器状态"}}
 
 
 class BrowserModeIn(BaseModel):

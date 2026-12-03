@@ -1,191 +1,78 @@
+
 <script setup>
-import { onMounted, onUnmounted, reactive, ref } from 'vue'
-import { ElMessage } from 'element-plus'
-import { apiXiamenSaveSettings, apiXiamenBrowser, apiXiamenBrowserMode, apiXiamenRecover, apiXiamenResetWindow, apiXiamenLoginConfig, apiXiamenLoginTest, apiXiamenLoginSms } from '../api'
+import { onMounted, onUnmounted, ref, watch } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import XiamenConnection from './XiamenConnection.vue'
+import { apiLocalBrowserSettings, apiLocalBrowserPair, apiLocalBrowserMode } from '../api'
 import { isAdmin } from '../composables/auth'
-defineProps({ state: { type: Object, default: () => ({}) } })
+const props = defineProps({ state: { type: Object, default: () => ({}) } })
 const emit = defineEmits(['saved'])
-const form = reactive({ cookie: '', uds: '' })
-const saving = ref(false), browser = ref({}), browserBusy = ref(false)
-const recovering = ref(false)
-const recoveryMessage = ref('')
-const loginForm = reactive({ enabled: false, account: '', password: '', consent: false })
-const loginMessage = ref('')
-const loginResultType = ref('info')
-const smsCode = ref(''), smsMessage = ref('')
-let refreshTimer, refreshing = false
-async function submitSms() {
-  if (!/^[0-9]{4,8}$/.test(smsCode.value.trim())) return ElMessage.warning('请输入 4–8 位数字短信验证码')
-  browserBusy.value = true; smsMessage.value = '正在提交验证码并验证登录…'
-  const code = smsCode.value.trim()
-  smsCode.value = ''
-  try {
-    const result = await apiXiamenLoginSms({ challengeId: browser.value.sms.challengeId, code })
-    smsMessage.value = result.message
-    await refreshBrowser(false); emit('saved')
-  } catch (e) { smsMessage.value = e.message }
-  finally { browserBusy.value = false }
-}
-async function saveLogin(clear = false) {
-  browserBusy.value = true; loginMessage.value = ''
-  try {
-    await apiXiamenLoginConfig({ ...loginForm, clear })
-    loginForm.account = ''; loginForm.password = ''; loginForm.consent = false
-    await refreshBrowser()
-    ElMessage.success(clear ? '已删除保存的账号密码' : '已保存，请点击登录厦航')
-  } catch (e) { ElMessage.error(e.message) }
-  finally { browserBusy.value = false }
-}
-async function testLogin() {
-  const hasNewCredentials = !!(loginForm.account.trim() || loginForm.password)
-  if (hasNewCredentials && !loginForm.consent) return ElMessage.warning('请先确认官网协议及登录授权')
-  browserBusy.value = true; loginResultType.value = 'info'
-  loginMessage.value = '正在接管浏览器并登录；如有采集请求，先等待它结束。登录不会启动采集。'
-  try {
-    const result = await apiXiamenLoginTest(hasNewCredentials ? { ...loginForm } : {})
-    loginMessage.value = result.message
-    loginResultType.value = result.success ? 'success' : 'warning'
-    loginForm.account = ''; loginForm.password = ''
-    await refreshBrowser(); emit('saved')
-  } catch (e) { loginMessage.value = e.message; loginResultType.value = 'error' }
-  finally { browserBusy.value = false }
-}
-async function resetWindow() {
-  browserBusy.value = true
-  try { ElMessage.success((await apiXiamenResetWindow()).message) }
-  catch (e) { ElMessage.error(e.message) }
-  finally { browserBusy.value = false }
-}
-async function recover() {
-  recovering.value = true; recoveryMessage.value = ''
-  try {
-    const result = await apiXiamenRecover()
-    recoveryMessage.value = result.message
-    await refreshBrowser(); emit('saved')
-    ElMessage.success('已恢复查询，可执行一次验证')
-  } catch (e) { ElMessage.error(e.message) }
-  finally { recovering.value = false }
-}
-async function refreshBrowser(syncForm = true) {
+const tab = ref('server'), connection = ref({ mode: 'server', online: false }), busy = ref(false)
+const pairKey = ref(''), error = ref(''), loaded = ref(false)
+let timer, refreshing = false
+watch(() => props.state.browserEndpoint, (value) => {
+  if (!isAdmin() && value) { connection.value.mode = value; tab.value = value }
+}, { immediate: true })
+async function refresh() {
   if (!isAdmin() || refreshing) return
   refreshing = true
   try {
-    const data = (await apiXiamenBrowser()).data
-    if (data.sms?.challengeId !== browser.value.sms?.challengeId) smsCode.value = ''
-    browser.value = data
-    if (syncForm) loginForm.enabled = !!browser.value.autoLogin?.enabled
-  } catch (e) { if (syncForm) ElMessage.error(e.message) }
+    connection.value = await apiLocalBrowserSettings()
+    if (!loaded.value) tab.value = connection.value.mode
+    loaded.value = true; error.value = ''
+  } catch (e) { error.value = e.message }
   finally { refreshing = false }
 }
-async function browserMode(maintenance) {
-  browserBusy.value = true
-  try {
-    await apiXiamenBrowserMode(maintenance)
-    await refreshBrowser(); emit('saved')
-    ElMessage.success(maintenance ? '已进入登录维护模式' : '已交还自动采集，请执行一次任务验证会话')
-  } catch (e) { ElMessage.error(e.message) }
-  finally { browserBusy.value = false }
+async function pair() {
+  if (connection.value.paired) {
+    try { await ElMessageBox.confirm('重新生成后，原本地端需使用新密钥连接。', '重新配对', { type: 'warning' }) }
+    catch { return }
+  }
+  busy.value = true
+  try { pairKey.value = (await apiLocalBrowserPair()).key; await refresh() }
+  catch (e) { ElMessage.error(e.message) }
+  finally { busy.value = false }
 }
-onMounted(() => {
-  refreshBrowser()
-  refreshTimer = setInterval(() => { if (!browserBusy.value) refreshBrowser(false) }, 5000)
-})
-onUnmounted(() => clearInterval(refreshTimer))
-async function save() {
-  if (!form.cookie.trim() || !form.uds.trim()) return ElMessage.warning('请同时填写 Cookie 和 uds')
-  saving.value = true
+async function activate(mode) {
+  busy.value = true
   try {
-    await apiXiamenSaveSettings(form)
-    form.cookie = ''; form.uds = ''
-    ElMessage.success('厦航会话已更新，未发送查询请求')
-    emit('saved')
+    await apiLocalBrowserMode(mode)
+    await refresh(); emit('saved')
+    ElMessage.success('已切换采集端，请检查登录状态后执行任务')
   } catch (e) { ElMessage.error(e.message) }
-  finally { saving.value = false }
+  finally { busy.value = false }
 }
+onMounted(() => { refresh(); timer = setInterval(refresh, 5000) })
+onUnmounted(() => clearInterval(timer))
 </script>
-
 <template>
-  <div style="max-width: 900px">
-    <div v-if="isAdmin()" style="margin-bottom:20px">
-      <el-button type="warning" :loading="recovering" :disabled="state.busy || browserBusy || browser.sms?.waiting" @click="recover">清除错误并恢复</el-button>
-      <p class="hint">修复问题、完成登录后，点击恢复可清除解析或网络错误的冷却，并交还浏览器采集。不会自动执行或启用定时任务；航司限流及验证冷却需等待结束。</p>
-      <el-alert v-if="recoveryMessage" :title="recoveryMessage" type="success" :closable="false" show-icon />
-    </div>
-    <div v-if="state.collector === 'browser'">
-      <el-alert title="服务器浏览器模式：由官网生成请求凭据，无需粘贴 Cookie 和 uds。" type="info" :closable="false" />
-      <div v-if="isAdmin()" style="margin:20px 0">
-        <h3>厦航账号登录</h3>
-        <p>填写下方账号密码后点击登录，或使用已保存的账号。通常直接完成登录；官网要求短信验证时才显示验证码输入框。</p>
-        <el-button type="primary" :loading="browserBusy" :disabled="!browser.available || browser.sms?.waiting" @click="testLogin">{{ state.busy ? '暂停采集并登录厦航' : '登录厦航' }}</el-button>
-        <el-button @click="refreshBrowser(false)">刷新登录状态</el-button>
-        <p v-if="state.busy" class="hint">登录将暂停正在执行及排队的厦航任务，保留进度，等待当前请求结束后操作浏览器。登录完成后自行恢复任务。</p>
-        <el-alert v-if="loginMessage || browser.login?.message" :title="loginMessage || browser.login.message" :type="loginMessage ? loginResultType : browser.login?.status === 'failed' ? 'error' : browser.login?.status === 'verified' ? 'success' : 'info'" :closable="false" show-icon />
-        <p class="hint">登录和采集分别操作；登录不查询航班、不增加采集次数、不自动启动任务。登录状态表示最近一次验证结果。</p>
+  <el-alert v-if="error" :title="error" type="error" :closable="false" />
+  <el-tabs v-model="tab">
+    <el-tab-pane v-for="endpoint in ['server', 'local']" :key="endpoint" :name="endpoint" :label="endpoint === 'server' ? '服务器采集' : '本地采集'">
+      <div class="connection-bar">
+        <el-tag :type="connection.mode === endpoint ? 'success' : 'info'">{{ connection.mode === endpoint ? '当前采集端' : '未启用' }}</el-tag>
+        <el-tag v-if="endpoint === 'local'" :type="connection.online ? 'success' : 'warning'">{{ connection.online ? '本机已连接' : '本机离线' }}</el-tag>
+        <el-button v-if="isAdmin() && connection.mode !== endpoint" type="primary" :loading="busy" :disabled="!loaded || state.busy || state.loginBusy || (endpoint === 'local' && !connection.online)" @click="activate(endpoint)">启用{{ endpoint === 'local' ? '本地' : '服务器' }}采集</el-button>
       </div>
-      <p>需要图形验证或手动处理官网页面时，可进入登录维护并打开远程浏览器。</p>
-      <p v-if="isAdmin()">浏览器：{{ !browser.available ? '未连接' : browser.busy ? '正在采集' : browser.maintenance ? '登录维护中' : '已交还采集' }}</p>
-      <el-alert v-if="browser.lastError" :title="browser.lastError" type="warning" :closable="false" />
-      <div v-if="isAdmin() && browser.sms?.waiting" style="margin:20px 0">
-        <el-alert title="等待新设备短信验证：验证码已由厦航发送到绑定手机，请在下方填写" type="warning" :closable="false" show-icon />
-        <el-form label-position="top" @submit.prevent="submitSms">
-          <el-form-item label="短信验证码">
-            <el-input v-model="smsCode" inputmode="numeric" maxlength="8" autocomplete="one-time-code" placeholder="输入手机收到的短信验证码" style="max-width:300px" :disabled="browserBusy" />
-          </el-form-item>
-          <el-button type="primary" :loading="browserBusy" :disabled="state.busy || browser.busy || browser.sms.attemptsLeft === 0" @click="submitSms">提交验证码并验证登录</el-button>
-        </el-form>
-        <p class="hint">在当前官网页面提交，不刷新页面，也不会重复发送短信。验证成功后到任务页继续执行；验证码错误或过期请检查提示。本页最多提交三次。</p>
-      </div>
-      <el-alert v-if="smsMessage" :title="smsMessage" type="info" :closable="false" />
-      <div v-if="isAdmin()" style="margin:16px 0">
-        <el-button :disabled="state.busy || browserBusy" @click="browserMode(true)">进入登录维护</el-button>
-        <el-button type="primary" :disabled="state.busy || browserBusy || browser.sms?.waiting || !browser.available" @click="browserMode(false)">完成登录，交还采集</el-button>
-        <el-button @click="refreshBrowser">刷新浏览器状态</el-button>
-        <el-button :disabled="state.busy || browserBusy || !browser.available" @click="resetWindow">重置浏览器窗口</el-button>
-      </div>
-      <p class="hint">远程浏览器默认只在服务器 127.0.0.1:6080 开放；连接方式见仓库 docs/server-browser.md。登录后需手动恢复已停用的定时任务。</p>
-      <el-form v-if="isAdmin()" label-position="top" style="margin-top:24px" @submit.prevent="saveLogin()">
-        <h3>会员账号设置</h3>
-        <p class="hint">手动登录无需开启自动重登。开启后，采集过程中明确登录失效会尝试重登一次；短信验证在本页填写，图形验证需要进入远程浏览器处理。</p>
-        <el-form-item label="采集掉线后自动重登"><el-switch v-model="loginForm.enabled" :disabled="browserBusy" /></el-form-item>
-        <el-form-item label="白鹭卡号 / 证件号码 / 手机号">
-          <el-input v-model="loginForm.account" autocomplete="off" :placeholder="browser.autoLogin?.configured ? `已保存 ${browser.autoLogin.accountHint}；留空保留` : '填写会员登录账号'" />
-        </el-form-item>
-        <el-form-item label="会员登录密码">
-          <el-input v-model="loginForm.password" type="password" show-password autocomplete="new-password" :placeholder="browser.autoLogin?.configured ? '已保存；留空保留，修改账号时须重新填写' : '填写密码'" />
-        </el-form-item>
-        <el-form-item>
-          <el-checkbox v-model="loginForm.consent">我已阅读并同意官网会员手册和隐私通知，授权使用此账号自动登录</el-checkbox>
-          <p class="hint"><a href="https://ffp.xiamenair.com/zh-cn/handbook" target="_blank" rel="noopener noreferrer">会员手册</a> · <a href="https://www.xiamenair.com/brandnew_CN/travel-transport-clause.html" target="_blank" rel="noopener noreferrer">隐私通知</a></p>
-        </el-form-item>
-        <el-button :disabled="state.busy || browserBusy || !browser.available" @click="saveLogin()">保存账号设置</el-button>
-        <el-button type="primary" :disabled="browserBusy || browser.sms?.waiting || !browser.available" @click="testLogin">{{ state.busy ? '暂停采集并登录厦航' : '登录厦航' }}</el-button>
-        <el-button type="danger" plain :disabled="state.busy || browserBusy" @click="saveLogin(true)">删除已保存账号密码</el-button>
-        <p class="hint">密码加密保存，不回显。登录成功后到任务页执行一次，定时任务仍需自行启用。</p>
-        <el-alert v-if="browser.autoLogin?.needsAttention" title="自动登录需要检查，请确认配置或在远程浏览器完成验证后测试" type="warning" :closable="false" />
-      </el-form>
-    </div>
-    <template v-else>
-    <el-alert :type="state.configured ? 'success' : 'warning'" :closable="false" show-icon
-      :title="state.configured ? `已配置厦航会话 · 更新于 ${state.updatedAt?.replace('T', ' ')}` : '尚未配置厦航会话'" />
-    <p class="hint">从厦航航班查询的同一条 shopping 请求中复制 Cookie 和 uds。两者独立于九旅行 Cookie；保存不会发送请求，也不会清除当天请求计数或冷却时间。保存后不回显凭据。</p>
-    <el-form v-if="isAdmin()" label-position="top" @submit.prevent="save">
-      <el-form-item label="厦航 Cookie"><el-input v-model="form.cookie" type="textarea" :rows="4" placeholder="粘贴完整 Cookie；更新时填写新值" /></el-form-item>
-      <el-form-item label="uds 请求头"><el-input v-model="form.uds" type="password" show-password autocomplete="off" placeholder="粘贴同一请求的 uds 值" /></el-form-item>
-      <el-button type="primary" :loading="saving" :disabled="state.busy" @click="save">保存厦航会话</el-button>
-      <span v-if="state.busy" class="hint"> 请先停止任务，等待当前查询结束。</span>
-    </el-form>
-    <el-alert v-else title="请联系管理员更新厦航会话" type="info" :closable="false" />
-    </template>
-    <el-divider />
-    <h3>采集规则</h3>
-    <ul class="rules">
-      <li>单成人现金报价，只保存明确标注“限时优惠”的整程产品；不把舱位价差当优惠金额。</li>
-      <li>首次查询也等待。默认每次间隔 30–60 秒，可在任务中延长；所有厦航任务和手动查询共用单一队列。</li>
-      <li>每 10 次请求额外休息 3–5 分钟；每日请求数量不限，失败请求也计数，重启不重置当日统计。</li>
-      <li>同航线、同日期、同承运筛选的成功结果在 10 分钟内复用，减少重复请求。</li>
-      <li>限流或验证要求触发至少 1 小时冷却，并尊重服务器要求的更长等待；会话失效停止采集，更新后手动恢复任务。</li>
-      <li>网络或接口错误停止当次任务，冷却 15 分钟；无自动连续重试。这些措施降低请求频率，不能保证不会触发风控。</li>
-    </ul>
-  </div>
+      <template v-if="endpoint === 'local' && isAdmin()">
+        <p class="brief">本机浏览器查询，结果自动上传服务器。采集期间请保持本机程序运行。</p>
+        <el-button :loading="busy" :disabled="state.busy || state.loginBusy" @click="pair">{{ connection.paired ? '重新生成连接密钥' : '生成连接密钥' }}</el-button>
+        <el-input v-if="pairKey" v-model="pairKey" type="password" show-password readonly class="pair-key" />
+        <details class="help">
+          <summary>首次连接说明</summary>
+          <p>在本机项目目录运行以下命令，填写服务器网址和上方连接密钥，然后点击“启用本地采集”。</p>
+          <code>powershell -ExecutionPolicy Bypass -File .\start-local-browser.ps1</code>
+          <p>需要 Python 3.11 或更新版本。使用 HTTPS 网址；HTTP 服务可通过 SSH 转发后填写 localhost 地址。密钥仅本次显示，请勿分享。</p>
+        </details>
+      </template>
+      <XiamenConnection v-if="connection.mode === endpoint && tab === endpoint && (loaded || !isAdmin())" :key="endpoint" :endpoint="endpoint" :state="state" @saved="emit('saved')" />
+      <p v-else class="brief">启用后可管理此端的登录及浏览器；原有任务和数据保留。</p>
+    </el-tab-pane>
+  </el-tabs>
 </template>
-<style scoped>.hint { color: #606266; line-height: 1.8; font-size: 13px; }.rules { color: #606266; line-height: 2; padding-left: 20px; }</style>
+<style scoped>
+.connection-bar { display: flex; gap: 12px; align-items: center; margin: 0 0 20px; }
+.brief, .help { color: #606266; font-size: 13px; margin: 16px 0; line-height: 1.8; }
+.help summary { cursor: pointer; color: #409eff; }
+.pair-key { display: block; max-width: 560px; margin: 12px 0; }
+</style>

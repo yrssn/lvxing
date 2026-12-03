@@ -190,10 +190,12 @@ gate = RequestGate()
 
 
 def public_settings():
+    import local_browser
     session, state = read_setting(SESSION_KEY), gate.state()
     return {
         "configured": browser_client.enabled() or bool(session.get("cookie") and session.get("uds")),
         "collector": "browser" if browser_client.enabled() else "http",
+        "browserEndpoint": "local" if local_browser.selected() else "server",
         "updatedAt": session.get("updatedAt", ""), "dailyLimit": None,
         "todayCount": state.get("count", 0), "blocked": bool(state.get("blocked")),
         "reason": state.get("reason", ""), "busy": gate.lock.locked(), "loginBusy": manual_login_active,
