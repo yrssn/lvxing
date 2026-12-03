@@ -22,7 +22,9 @@ docker compose -f docker-compose.prod.yml -f docker-compose.browser.yml up -d --
 powershell -ExecutionPolicy Bypass -File .\start-local-browser.ps1
 ```
 
-可以用 `-Python C:\你的环境\python.exe` 指定 Python。首次运行安装独立环境和 Chromium；后续复用。程序提示输入服务器首页网址和连接密钥，密钥输入不回显。
+可以用 `-Python C:\你的环境\python.exe` 指定 Python。首次运行安装独立 Python 环境；自动优先使用已安装的 Chrome，其次 Edge，仅两者均未找到时下载 Chromium。自定义安装位置可用 `-BrowserPath "D:\浏览器目录\chrome.exe"` 指定。程序提示输入服务器首页网址和连接密钥，密钥输入不回显。
+
+使用现有浏览器程序时，仍然打开独立采集窗口并使用本项目的浏览器配置目录，不会接管日常窗口或自动继承日常浏览器的登录状态。首次需在采集窗口登录，后续复用该窗口的配置。
 
 4. 网页出现“本机已连接”后，点击“启用本地采集”。在本机弹出的专用浏览器登录，或用网页的“登录厦航”操作。需要短信验证码时仍在网页填写；图形验证在本机浏览器完成。
 5. 手动登录完成后点击“完成登录，交还采集”，再到原任务页执行。任务、数据、导出和请求间隔继续使用原来的逻辑。

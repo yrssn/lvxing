@@ -109,6 +109,35 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(listeners, {})
             ctx.unroute.assert_awaited_once()
 
+    async def test_query_success_supersedes_old_login_failure_without_claiming_member_login(self):
+        fixture = WorkerTests()
+        fixture.setUp()
+        listeners, guards = {}, []
+        page = SimpleNamespace(close=AsyncMock(), on=lambda *args: None, remove_listener=lambda *args: None)
+        ctx = SimpleNamespace(pages=[], new_page=AsyncMock(return_value=page),
+                              on=lambda name, cb: listeners.update({name: cb}),
+                              remove_listener=lambda name, cb: listeners.pop(name), unroute=AsyncMock())
+        async def register(pattern, guard):
+            guards[:] = [guard]
+        ctx.route = register
+        payload = {"success": True, "result": {"odInfos": []}}
+        async def submit(page, query):
+            await guards[0](SimpleNamespace(request=fixture.request, continue_=AsyncMock(), abort=AsyncMock()))
+            listeners['response'](SimpleNamespace(request=fixture.request, status=200, headers={}, json=AsyncMock(return_value=payload)))
+        old_login = {"status": "failed", "message": "未收到登录确认"}
+        with patch.object(worker, 'context', ctx), patch.object(worker, 'maintenance', False), \
+             patch.object(worker, 'lock', asyncio.Lock()), patch.object(worker, 'submit', submit), \
+             patch.object(worker, 'login_state', old_login), patch.object(worker, 'query_state', {}), \
+             patch.object(worker, 'last_error', '旧登录错误'):
+            await worker.query(fixture.query)
+            self.assertTrue(worker.query_state['success'])
+            self.assertEqual(worker.login_state, old_login)
+            self.assertEqual(worker.last_error, '')
+            payload['success'] = False
+            await worker.query(fixture.query)
+            self.assertFalse(worker.query_state['success'])
+            self.assertTrue(worker.maintenance)
+
     async def test_maintenance_prevents_any_query(self):
         with patch.object(worker, "maintenance", True), patch.object(worker, "context", None):
             result = await worker.query(worker.Query(dpt="SHA", arr="MEL", flightDate="2026-12-04"))

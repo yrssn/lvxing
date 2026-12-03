@@ -1,9 +1,9 @@
 <script setup>
-import { onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { apiXiamenSaveSettings, apiXiamenBrowser, apiXiamenBrowserMode, apiXiamenRecover, apiXiamenResetWindow, apiXiamenLoginConfig, apiXiamenLoginTest, apiXiamenLoginSms } from '../api'
 import { isAdmin } from '../composables/auth'
-defineProps({ state: { type: Object, default: () => ({}) }, endpoint: { type: String, default: 'server' } })
+const props = defineProps({ state: { type: Object, default: () => ({}) }, endpoint: { type: String, default: 'server' } })
 const showHelp = ref(false)
 const emit = defineEmits(['saved'])
 const form = reactive({ cookie: '', uds: '' })
@@ -14,6 +14,7 @@ const loginForm = reactive({ enabled: false, account: '', password: '', consent:
 const loginMessage = ref('')
 const loginResultType = ref('info')
 const smsCode = ref(''), smsMessage = ref('')
+const queryAvailable = computed(() => browser.value.query?.success && !props.state.blocked && !browser.value.maintenance && !browser.value.lastError && !browserBusy.value)
 let refreshTimer, refreshing = false
 async function submitSms() {
   if (!/^[0-9]{4,8}$/.test(smsCode.value.trim())) return ElMessage.warning('请输入 4–8 位数字短信验证码')
@@ -120,7 +121,8 @@ async function save() {
         <el-button type="primary" :loading="browserBusy" :disabled="!browser.available || browser.sms?.waiting" @click="testLogin">{{ state.busy ? '暂停采集并登录厦航' : '登录厦航' }}</el-button>
         <el-button @click="refreshBrowser(false)">刷新登录状态</el-button>
         <p v-if="state.busy" class="hint">登录将暂停正在执行及排队的厦航任务，保留进度，等待当前请求结束后操作浏览器。登录完成后自行恢复任务。</p>
-        <el-alert v-if="loginMessage || browser.login?.message" :title="loginMessage || browser.login.message" :type="loginMessage ? loginResultType : browser.login?.status === 'failed' ? 'error' : browser.login?.status === 'verified' ? 'success' : 'info'" :closable="false" show-icon />
+        <el-alert v-if="queryAvailable" title="最近一次官网查询成功，可继续采集" type="success" :closable="false" show-icon />
+        <el-alert v-else-if="loginMessage || browser.login?.message" :title="'最近登录操作：' + (loginMessage || browser.login.message)" :type="loginMessage ? loginResultType : browser.login?.status === 'failed' ? 'warning' : browser.login?.status === 'verified' ? 'success' : 'info'" :closable="false" show-icon />
         <p class="hint">登录和采集分别操作；登录不查询航班、不增加采集次数、不自动启动任务。登录状态表示最近一次验证结果。</p>
       </div>
       <p class="hint">图形验证请进入登录维护，在{{ endpoint === 'local' ? '本机' : '远程' }}浏览器完成。</p>

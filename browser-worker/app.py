@@ -22,6 +22,7 @@ context = None
 maintenance = True  # Restart always requires explicit operator handover.
 last_error = ""
 login_state = {"status": "unknown", "message": "尚未验证登录"}
+query_state = {"success": False}
 pending_sms = None  # Page-bound, in-memory only. Never persist an SMS code.
 LOGIN_URL = ("https://ecipuia.xiamenair.com/api/v1/oauth2/authorize?uia_type=st&lang=zh-cn"
              "&client_id=uiaweb_client&redirect_uri=https%3A%2F%2Fwww.xiamenair.com%2Fzh-cn%2Flogin-success.html")
@@ -249,7 +250,7 @@ async def perform_login(page, account, password, sms_code=None):
 
 
 async def login_once(manual=False):
-    global maintenance, last_error, login_state
+    global maintenance, last_error, login_state, query_state
     if lock.locked():
         raise HTTPException(409, "请等待当前操作结束")
     if (await sms_status()).get("waiting"):
@@ -269,6 +270,7 @@ async def login_once(manual=False):
             store_credentials(value)  # Crash/restart must not cause a password retry loop.
             maintenance = True
             login_state = {"status": "logging_in", "message": "正在提交账号密码并验证官网登录"}
+            query_state = {"success": False}
             ok = await perform_login(context.pages[0], value["account"], value["password"])
             if ok:
                 value["needsAttention"] = False
@@ -300,6 +302,7 @@ async def lifespan(app):
     async with async_playwright() as pw:
         context = await pw.chromium.launch_persistent_context(
             os.environ.get("BROWSER_PROFILE", "/data/profile"), headless=False,
+            executable_path=os.environ.get("BROWSER_EXECUTABLE_PATH") or None,
             no_viewport=True, locale="zh-CN",
             args=["--window-position=20,20", "--window-size=1360,900"],
             timezone_id="Asia/Shanghai", accept_downloads=False,
@@ -415,7 +418,7 @@ async def reset_window():
 async def status():
     return {"available": context is not None, "maintenance": maintenance,
             "busy": lock.locked(), "lastError": last_error, "autoLogin": public_credentials(),
-            "sms": await sms_status(), "login": login_state}
+            "sms": await sms_status(), "login": login_state, "query": query_state}
 
 
 class Mode(BaseModel):
@@ -477,7 +480,7 @@ async def submit(page, query):
 
 @app.post("/query")
 async def query(body: Query):
-    global maintenance, last_error
+    global maintenance, last_error, query_state
     if maintenance:
         return {"error": "maintenance", "message": "浏览器处于登录维护模式，请完成登录后交还自动采集"}
     if lock.locked():
@@ -548,19 +551,24 @@ async def query(body: Query):
                 await submit(page, body)
                 result = await future
             if result.get("error"):
+                query_state = {"success": False}
                 maintenance = True
                 last_error = result["message"]
                 return result
             if result["status"] != 200 or result["data"].get("success") is not True:
+                query_state = {"success": False}
                 maintenance = True
                 last_error = "官网返回错误，请进入远程浏览器检查登录或验证要求"
             else:
                 last_error = ""
+                query_state = {"success": True, "checkedAt": int(time.time()),
+                               "message": "最近一次官网查询成功，可继续采集"}
                 for tab in list(context.pages):
                     if tab not in before:
                         await tab.close()
             return result
         except TimeoutError:
+            query_state = {"success": False}
             maintenance = True
             if sent:
                 last_error = "官网查询请求已发出，但在时限内未完成响应，请检查服务器网络和资源占用"
@@ -570,10 +578,12 @@ async def query(body: Query):
                 last_error = "页面未在时限内发出查询请求，请检查网页加载、登录、验证码和服务器资源占用"
             return {"error": "browser", "message": last_error}
         except asyncio.CancelledError:
+            query_state = {"success": False}
             maintenance = True
             last_error = "查询被中断，请检查浏览器后重新交还采集"
             raise
         except Exception as exc:
+            query_state = {"success": False}
             maintenance = True
             last_error = f"浏览器操作失败（{type(exc).__name__}），请进入维护模式检查"
             return {"error": "browser", "message": last_error}
