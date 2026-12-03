@@ -8,6 +8,16 @@
 
 ## 服务划分
 
+### 与本地采集的关系
+
+服务器和本地浏览器采集复用 `browser-worker/app.py` 的 Playwright 自动化逻辑：打开官网查询页，让官网 JavaScript 发起请求，监听本次查询对应的 shopping JSON 响应，再交给后端解析、入库。它不是对页面截图做 OCR。任务调度、请求间隔、缓存、冷却和 MySQL 数据都仍在服务器端。
+
+服务器模式的浏览器运行于 Linux Docker 容器，访问厦航使用服务器网络。Xvfb 提供虚拟显示屏，Fluxbox 管理窗口，x11vnc 提供桌面访问，noVNC 将桌面显示在网页上；这些组件用于人工登录和处理验证。你在本机打开 noVNC 只是远程操作，查询仍在服务器执行，关闭 noVNC 网页通常也不会停止浏览器进程。
+
+本地模式的浏览器运行在 Windows 电脑，访问厦航使用本机网络。Python 客户端通过 httpx 主动轮询服务器领取命令，再上传查询响应；服务器不用主动连接你的电脑，也不需要本机开放入站端口。本地断网、休眠或退出客户端后不能继续执行，不会自动切回服务器。两端登录 profile 独立，切换后需要验证当前端是否可用。
+
+本地使用 Python 3.11+、Playwright、Chrome/Edge、httpx 和进程内 FastAPI；管理页面使用 Vue 3 / Element Plus，后端使用 FastAPI / SQLAlchemy / MySQL。具体通信、凭据保存和后台不弹窗操作见 [本地浏览器采集技术说明](local-browser.md#技术架构)。无头模式是浏览器启动参数，与“维护/交还”状态不同，交还采集不会自动隐藏已启动的可见浏览器。
+
 - `frontend`：连接设置显示采集模式、浏览器状态、维护/交还按钮。
 - `backend`：沿用任务队列、请求间隔、每日计数、风控冷却、解析和 MySQL 快照。通过 Docker 内网调用 browser-worker。
 - `browser`：Playwright Python + Chromium + Xvfb + Fluxbox + x11vnc + noVNC；单进程、单浏览器、持久化 profile，一个请求只放行一次与目标匹配的 shopping 请求。

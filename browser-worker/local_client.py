@@ -14,6 +14,9 @@ ALLOWED = {"/status", "/mode", "/window/reset", "/login/config", "/login", "/log
 
 
 async def run():
+    # Local runs default to headless even when launched without the PS1 wrapper.
+    # The wrapper explicitly sets 0 for manual login with -ShowBrowser.
+    os.environ.setdefault("BROWSER_HEADLESS", "1")
     DATA.mkdir(exist_ok=True)
     settings = DATA / "connection.json"
     cfg = json.loads(settings.read_text("utf-8")) if settings.exists() else {}
