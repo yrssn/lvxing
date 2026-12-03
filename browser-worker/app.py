@@ -31,13 +31,15 @@ async def lifespan(app):
     async with async_playwright() as pw:
         context = await pw.chromium.launch_persistent_context(
             os.environ.get("BROWSER_PROFILE", "/data/profile"), headless=False,
-            viewport={"width": 1440, "height": 1000}, locale="zh-CN",
+            no_viewport=True, locale="zh-CN",
+            args=["--window-position=20,20", "--window-size=1360,900"],
             timezone_id="Asia/Shanghai", accept_downloads=False,
         )
         # Only the active, rate-limited query may send shopping requests.
         # Login/account endpoints remain available in the remote desktop.
         await context.route("**/offer/api/v3/offer/shopping*", lambda route: route.abort())
         page = context.pages[0] if context.pages else await context.new_page()
+        await restore_windows()
         try:
             await page.goto(HOME, wait_until="domcontentloaded", timeout=45000)
         except Exception:
@@ -49,6 +51,37 @@ async def lifespan(app):
 
 
 app = FastAPI(lifespan=lifespan, dependencies=[Depends(authorized)])
+
+
+async def restore_windows():
+    """Keep the entire native window, including browser chrome, inside Xvfb."""
+    seen = set()
+    for page in list(context.pages):
+        session = await context.new_cdp_session(page)
+        try:
+            info = await session.send("Browser.getWindowForTarget")
+            window_id = info["windowId"]
+            if window_id in seen:
+                continue
+            seen.add(window_id)
+            await session.send("Browser.setWindowBounds", {
+                "windowId": window_id, "bounds": {"windowState": "normal"}})
+            await session.send("Browser.setWindowBounds", {
+                "windowId": window_id, "bounds": {"left": 20, "top": 20, "width": 1360, "height": 900}})
+        finally:
+            await session.detach()
+    return len(seen)
+
+
+@app.post("/window/reset")
+async def reset_window():
+    if lock.locked():
+        raise HTTPException(409, "采集中，请先停止任务并等待当前请求结束")
+    async with lock:
+        if context is None or not context.pages:
+            raise HTTPException(503, "浏览器尚未就绪")
+        count = await restore_windows()
+        return {"success": True, "windows": count}
 
 
 @app.get("/status")

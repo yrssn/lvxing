@@ -67,9 +67,23 @@ def request_body(origin, destination, flight_date):
 def response_error(response, data):
     """不要把 HTTP 200 当作业务成功，也不要把限流当作无优惠。"""
     code, tip = data.get("code"), str(data.get("tip", "")).lower()
-    if response.status_code == 401 or code == 1001 or "uds-empty" in tip or "token" in tip or "登录" in tip:
-        return "session", ("厦航会话已失效，请进入浏览器维护完成登录，再交还采集" if browser_client.enabled() else "厦航会话已失效或缺失，请更新 Cookie 和 uds；本次采集已停止")
-    if response.status_code in (403, 429) or code == 956100 or any(k in tip for k in ("captcha", "验证", "频繁", "风控")):
+    if response.status_code == 200 and data.get("success") is True and code == 0:
+        return None
+    # Preserve explicit rate-limit/verification signals, even if the tip also
+    # mentions a token. Do not expose upstream text that may contain credentials.
+    if response.status_code in (403, 429) or any(k in tip for k in ("captcha", "验证", "频繁", "风控")):
+        return "risk", "厦航返回限流或验证要求，本次采集已停止并进入冷却"
+    safe_code = str(code) if isinstance(code, int) or (isinstance(code, str) and code.isdigit() and len(code) < 12) else "未知"
+    detail = f"（HTTP {response.status_code}，业务码 {safe_code}）"
+    if "uds-empty" in tip:
+        return "session", ("厦航拒绝查询：请求凭据 uds 缺失" + detail +
+            ("；不等同于账号退出，请检查远程查询页，处理后点击清除错误并恢复" if browser_client.enabled()
+             else "；请更新同一次查询的 Cookie 和 uds"))
+    if response.status_code == 401 or code == 1001 or "登录" in tip:
+        return "session", "厦航要求重新认证" + detail + "；请检查登录状态，完成登录后恢复采集"
+    if "token" in tip:
+        return "session", "厦航返回请求令牌异常" + detail + "；请检查查询页及登录状态，不能仅据此确认账号已退出"
+    if code == 956100:
         return "risk", "厦航返回限流或验证要求，本次采集已停止并进入冷却"
     if response.status_code != 200 or data.get("success") is not True or code != 0:
         return "upstream", f"厦航接口错误（HTTP {response.status_code}，业务码 {str(code)[:40]}），本次采集已停止，15 分钟后再检查"
@@ -161,6 +175,7 @@ class RequestGate:
         return data
 
     def fail(self, state, kind, message, retry_after=None):
+        state["errorKind"] = kind
         if kind == "session":
             state["blocked"] = True
         else:

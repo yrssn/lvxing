@@ -356,6 +356,49 @@ class BrowserModeIn(BaseModel):
     maintenance: bool
 
 
+@router.post("/browser/window/reset")
+async def reset_browser_window(user: User = Depends(auth.require_admin)):
+    import browser_client
+    if not browser_client.enabled():
+        raise HTTPException(400, "服务器未启用浏览器模式")
+    if service.gate.lock.locked():
+        raise HTTPException(409, "请先停止任务并等待当前查询结束")
+    async with service.gate.lock:
+        try:
+            await browser_client.call("/window/reset", {})
+        except Exception:
+            raise HTTPException(503, "重置失败，请确认浏览器服务已更新且没有任务在执行")
+    return {"success": True, "message": "已恢复浏览器窗口位置与大小，请查看远程桌面"}
+
+
+@router.post("/recover")
+async def recover(user: User = Depends(auth.require_admin)):
+    """Explicit operator recovery; do not launch tasks or reset counters."""
+    import browser_client
+    if service.gate.lock.locked():
+        raise HTTPException(409, "请先停止任务并等待当前查询结束，再恢复")
+    async with service.gate.lock:
+        with SessionLocal() as db:
+            if db.query(XiamenTask).filter(XiamenTask.status.in_(scheduler.ACTIVE)).first():
+                raise HTTPException(409, "仍有排队或执行中的任务，请先停止，再恢复")
+        state = service.gate.state()
+        reason = state.get("reason", "")
+        if state.get("cooldownUntil", 0) > service.time.time() and (
+            state.get("errorKind") == "risk" or any(word in reason for word in ("限流", "验证要求", "风控"))
+        ):
+            raise HTTPException(409, "当前为航司限流或验证冷却，需完成验证并等待冷却结束；普通解析及网络错误可直接恢复")
+        if browser_client.enabled():
+            try:
+                await browser_client.call("/mode", {"maintenance": False})
+            except Exception:
+                raise HTTPException(503, "浏览器服务未就绪，未清除错误；请检查服务并完成登录后重试")
+        elif not service.public_settings()["configured"]:
+            raise HTTPException(409, "请先保存有效的 Cookie 和 uds，再恢复")
+        state.update(blocked=False, cooldownUntil=0, reason="", errorKind="")
+        service.gate.save(state)
+        return {"success": True, "message": "已清除错误并恢复查询；请执行一次验证。定时任务需自行启用，已有数据及今日计数保留。"}
+
+
 @router.post("/browser/mode")
 async def browser_mode(body: BrowserModeIn, user: User = Depends(auth.require_admin)):
     import browser_client

@@ -73,4 +73,6 @@ export const apiXiamenTaskDelete = (id) => del(`/api/xiamenair/tasks/${id}`)
 export const apiXiamenTaskLogs = (id) => get(`/api/xiamenair/tasks/${id}/logs`)
 
 export const apiXiamenBrowser = () => get('/api/xiamenair/browser')
+export const apiXiamenRecover = () => post('/api/xiamenair/recover')
+export const apiXiamenResetWindow = () => post('/api/xiamenair/browser/window/reset')
 export const apiXiamenBrowserMode = (maintenance) => post('/api/xiamenair/browser/mode', { maintenance })

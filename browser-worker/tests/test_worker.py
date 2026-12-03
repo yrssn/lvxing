@@ -52,6 +52,27 @@ class WorkerTests(unittest.TestCase):
 
 
 class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_restore_windows_normalizes_before_positioning_and_deduplicates_tabs(self):
+        sessions = [SimpleNamespace(send=AsyncMock(side_effect=[{"windowId": 7}, {}, {}]), detach=AsyncMock()),
+                    SimpleNamespace(send=AsyncMock(return_value={"windowId": 7}), detach=AsyncMock())]
+        ctx = SimpleNamespace(pages=[object(), object()], new_cdp_session=AsyncMock(side_effect=sessions))
+        with patch.object(worker, "context", ctx):
+            self.assertEqual(await worker.restore_windows(), 1)
+        calls = sessions[0].send.await_args_list
+        self.assertEqual(calls[1].args[1]["bounds"], {"windowState": "normal"})
+        self.assertEqual(calls[2].args[1]["bounds"], {"left": 20, "top": 20, "width": 1360, "height": 900})
+        self.assertEqual(sessions[1].send.await_count, 1)
+        for session in sessions:
+            session.detach.assert_awaited_once()
+
+    async def test_window_reset_rejects_active_query(self):
+        busy = asyncio.Lock()
+        await busy.acquire()
+        with patch.object(worker, "lock", busy):
+            with self.assertRaises(worker.HTTPException) as raised:
+                await worker.reset_window()
+            self.assertEqual(raised.exception.status_code, 409)
+
     async def test_navigation_does_not_wait_for_unrelated_page_scripts(self):
         page = SimpleNamespace(goto=AsyncMock())
         await worker.submit(page, worker.Query(dpt="SHA", arr="MEL", flightDate="2026-12-04"))

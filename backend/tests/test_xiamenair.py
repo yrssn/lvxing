@@ -26,6 +26,23 @@ FIXTURE = json.loads((Path(__file__).parent / "fixtures/xiamen_shopping.json").r
 
 
 class ParserTests(unittest.TestCase):
+    def test_auth_errors_distinguish_missing_uds_from_login(self):
+        with patch('browser_client.enabled', return_value=True):
+            kind, message = service.response_error(httpx.Response(200), {'success':False,'code':956100,'tip':'uds-empty'})
+        self.assertEqual(kind, 'session')
+        self.assertIn('uds 缺失', message)
+        self.assertIn('不等同于账号退出', message)
+        self.assertIn('956100', message)
+        kind, message = service.response_error(httpx.Response(401), {'success':False,'code':1001})
+        self.assertEqual(kind, 'session')
+        self.assertIn('重新认证', message)
+
+    def test_token_text_does_not_override_success_or_rate_limit(self):
+        self.assertIsNone(service.response_error(httpx.Response(200), {'success':True,'code':0,'tip':'token ok'}))
+        kind, message = service.response_error(httpx.Response(429), {'success':False,'tip':'token secret-value'})
+        self.assertEqual(kind, 'risk')
+        self.assertNotIn('secret-value', message)
+
     def test_schema_failure_identifies_missing_field_without_payload(self):
         with self.assertRaisesRegex(ResponseFormatError, r"result.offers.*缺少字段 offers"):
             parse_offers({'success': True, 'code': 0, 'result': {'odInfos': [{'flightInfos': [{}]}], 'private': 'secret'}})
@@ -161,6 +178,46 @@ class GateTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DatabaseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_recover_clears_schema_error_preserves_count_and_interval(self):
+        import browser_client
+        state=service.gate.state()
+        state.update(count=13, cooldownUntil=service.time.time()+900, reason='厦航响应解析失败',
+                     errorKind='schema', nextAllowed=123456, blocked=False)
+        service.gate.save(state)
+        with patch.object(browser_client,'enabled',return_value=True), patch.object(browser_client,'call',AsyncMock(return_value={'maintenance':False})):
+            response=self.client.post('/api/xiamenair/recover')
+        self.assertEqual(response.status_code,200,response.text)
+        restored=service.gate.state()
+        self.assertEqual(restored['count'],13)
+        self.assertEqual(restored['nextAllowed'],123456)
+        self.assertEqual(restored['cooldownUntil'],0)
+        self.assertEqual(restored['reason'],'')
+
+    async def test_recover_preserves_risk_cooldown(self):
+        import browser_client
+        state=service.gate.state()
+        state.update(cooldownUntil=service.time.time()+3600, reason='限流', errorKind='risk')
+        service.gate.save(state)
+        with patch.object(browser_client,'call',AsyncMock()) as call:
+            self.assertEqual(self.client.post('/api/xiamenair/recover').status_code,409)
+            call.assert_not_awaited()
+        self.assertEqual(service.gate.state()['cooldownUntil'],state['cooldownUntil'])
+
+    async def test_recover_failed_browser_does_not_clear_state(self):
+        import browser_client
+        state=service.gate.state();state.update(reason='解析失败',errorKind='schema')
+        service.gate.save(state)
+        with patch.object(browser_client,'enabled',return_value=True), patch.object(browser_client,'call',AsyncMock(side_effect=RuntimeError())):
+            self.assertEqual(self.client.post('/api/xiamenair/recover').status_code,503)
+        self.assertEqual(service.gate.state()['reason'],'解析失败')
+
+    async def test_recover_rejects_queued_tasks_and_non_admins(self):
+        self.task()
+        self.assertEqual(self.client.post('/api/xiamenair/recover').status_code,409)
+        self.app.dependency_overrides.pop(auth.require_admin)
+        self.app.dependency_overrides[auth.get_current_user]=lambda:User(id=2,username='viewer',is_admin=0)
+        self.assertEqual(self.client.post('/api/xiamenair/recover').status_code,403)
+
     async def test_export_all_filtered_rows_not_current_page_and_csv_escaping(self):
         import csv
         import io

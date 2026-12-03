@@ -1,12 +1,30 @@
 <script setup>
 import { onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { apiXiamenSaveSettings, apiXiamenBrowser, apiXiamenBrowserMode } from '../api'
+import { apiXiamenSaveSettings, apiXiamenBrowser, apiXiamenBrowserMode, apiXiamenRecover, apiXiamenResetWindow } from '../api'
 import { isAdmin } from '../composables/auth'
 defineProps({ state: { type: Object, default: () => ({}) } })
 const emit = defineEmits(['saved'])
 const form = reactive({ cookie: '', uds: '' })
 const saving = ref(false), browser = ref({}), browserBusy = ref(false)
+const recovering = ref(false)
+const recoveryMessage = ref('')
+async function resetWindow() {
+  browserBusy.value = true
+  try { ElMessage.success((await apiXiamenResetWindow()).message) }
+  catch (e) { ElMessage.error(e.message) }
+  finally { browserBusy.value = false }
+}
+async function recover() {
+  recovering.value = true; recoveryMessage.value = ''
+  try {
+    const result = await apiXiamenRecover()
+    recoveryMessage.value = result.message
+    await refreshBrowser(); emit('saved')
+    ElMessage.success('已恢复查询，可执行一次验证')
+  } catch (e) { ElMessage.error(e.message) }
+  finally { recovering.value = false }
+}
 async function refreshBrowser() {
   if (!isAdmin()) return
   try { browser.value = (await apiXiamenBrowser()).data } catch (e) { ElMessage.error(e.message) }
@@ -36,6 +54,11 @@ async function save() {
 
 <template>
   <div style="max-width: 900px">
+    <div v-if="isAdmin()" style="margin-bottom:20px">
+      <el-button type="warning" :loading="recovering" :disabled="state.busy || browserBusy" @click="recover">清除错误并恢复</el-button>
+      <p class="hint">修复问题、完成登录后，点击恢复可清除解析或网络错误的冷却，并交还浏览器采集。不会自动执行或启用定时任务；航司限流及验证冷却需等待结束。</p>
+      <el-alert v-if="recoveryMessage" :title="recoveryMessage" type="success" :closable="false" show-icon />
+    </div>
     <div v-if="state.collector === 'browser'">
       <el-alert title="服务器浏览器模式：由官网生成请求凭据，无需粘贴 Cookie 和 uds。" type="info" :closable="false" />
       <p>先进入维护模式，通过 SSH 隧道打开远程浏览器，完成登录或验证码后交还自动采集。交还不代表登录已验证，请执行一次任务确认。</p>
@@ -45,6 +68,7 @@ async function save() {
         <el-button :disabled="state.busy || browserBusy" @click="browserMode(true)">进入登录维护</el-button>
         <el-button type="primary" :disabled="state.busy || browserBusy || !browser.available" @click="browserMode(false)">完成登录，交还采集</el-button>
         <el-button @click="refreshBrowser">刷新浏览器状态</el-button>
+        <el-button :disabled="state.busy || browserBusy || !browser.available" @click="resetWindow">重置浏览器窗口</el-button>
       </div>
       <p class="hint">远程浏览器默认只在服务器 127.0.0.1:6080 开放；连接方式见仓库 docs/server-browser.md。登录后需手动恢复已停用的定时任务。</p>
     </div>
