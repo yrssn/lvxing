@@ -1,5 +1,6 @@
 """独立厦航任务队列，既不调用也不改变九旅行的调度器。"""
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 
 from models import XiamenTask, XiamenTaskLog
@@ -7,6 +8,7 @@ import xiamenair
 
 _loop_task = None
 _jobs = {}
+_controls = set()
 _execution_lock = asyncio.Lock()
 ACTIVE = ("queued", "running", "stopping")
 
@@ -38,8 +40,10 @@ def stop_requested(task_id):
         return not task or bool(task.stop_requested)
 
 
-def enqueue(task_id, trigger="manual"):
+def enqueue(task_id, trigger="manual", controlled=False):
     from db import SessionLocal
+    if task_id in _controls and not controlled:
+        return False
     with SessionLocal() as db:
         count = db.query(XiamenTask).filter(XiamenTask.id == task_id, XiamenTask.status == "idle").update(
             {"status": "queued", "stop_requested": 0})
@@ -53,6 +57,34 @@ def enqueue(task_id, trigger="manual"):
             _jobs.pop(task_id, None)
     job.add_done_callback(forget)
     return True
+
+
+@asynccontextmanager
+async def control_task(task_id):
+    """Serialize delete/restart and wait for the old runner before changing rows."""
+    from db import SessionLocal
+    if task_id in _controls:
+        raise xiamenair.CollectionStopped("此任务正在停止、重启或删除，请稍候", "busy")
+    _controls.add(task_id)
+    try:
+        with SessionLocal() as db:
+            task = db.get(XiamenTask, task_id)
+            if task and task.status in ACTIVE:
+                task.stop_requested, task.status, task.enabled, task.next_run_at = 1, "stopping", 0, None
+                db.commit()
+        job = _jobs.get(task_id)
+        if job and not job.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(job), timeout=240)
+            except TimeoutError:
+                raise xiamenair.CollectionStopped("已请求停止，当前请求尚未结束，请稍后重试", "busy") from None
+        with SessionLocal() as db:
+            task = db.get(XiamenTask, task_id)
+            if task and task.status in ACTIVE:
+                raise xiamenair.CollectionStopped("任务仍在停止中，请稍后重试", "busy")
+        yield
+    finally:
+        _controls.discard(task_id)
 
 
 async def run_task(task_id, trigger):
@@ -96,7 +128,7 @@ async def run_task(task_id, trigger):
                 ).order_by(XiamenTaskLog.id.desc()).first()
                 resumed = {}
                 scope = {(r["dpt"], r["arr"], str(d)) for d in dates for r in task.routes}
-                if (previous and previous.started_at.date() == xiamenair.now_cn().date()
+                if (trigger != "restart" and previous and previous.started_at.date() == xiamenair.now_cn().date()
                         and previous.total == len(scope)
                         and previous.status in ("blocked", "interrupted", "cancelled", "failed")):
                     for old in previous.detail or []:

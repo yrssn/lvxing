@@ -2,6 +2,7 @@
 import re
 import csv
 import io
+import asyncio
 from datetime import date, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -318,16 +319,46 @@ def toggle_task(task_id: int, body: ToggleIn, user: User = Depends(auth.get_curr
 
 
 @router.delete("/tasks/{task_id}")
-def delete_task(task_id: int, user: User = Depends(auth.get_current_user)):
+async def delete_task(task_id: int, user: User = Depends(auth.get_current_user)):
+    try:
+        async with scheduler.control_task(task_id):
+            with SessionLocal() as db:
+                t = db.get(XiamenTask, task_id)
+                if not t:
+                    raise HTTPException(404, "任务不存在")
+                db.delete(t)  # 保留已采集报价与日志
+                db.commit()
+                return {"success": True}
+    except service.CollectionStopped as exc:
+        raise HTTPException(409, str(exc)) from None
+
+
+@router.post("/tasks/{task_id}/restart")
+async def restart_task(task_id: int, user: User = Depends(auth.get_current_user)):
+    try:
+        async with scheduler.control_task(task_id):
+            with SessionLocal() as db:
+                if not db.get(XiamenTask, task_id):
+                    raise HTTPException(404, "任务不存在")
+            if not scheduler.enqueue(task_id, "restart", controlled=True):
+                raise HTTPException(409, "任务正在执行，请稍后再试")
+            return {"success": True, "message": "已从头重新排队执行，历史报价保留；有效缓存仍可复用"}
+    except service.CollectionStopped as exc:
+        raise HTTPException(409, str(exc)) from None
+
+
+@router.delete("/tasks/{task_id}/logs/{log_id}")
+def delete_task_log(task_id: int, log_id: int, user: User = Depends(auth.get_current_user)):
     with SessionLocal() as db:
-        t = db.get(XiamenTask, task_id)
-        if not t:
-            raise HTTPException(404, "任务不存在")
-        if t.status in scheduler.ACTIVE:
-            raise HTTPException(409, "请先停止任务")
-        db.delete(t)  # 保留已采集报价与日志
+        log = db.get(XiamenTaskLog, log_id)
+        if not log or log.task_id != task_id:
+            raise HTTPException(404, "日志不存在")
+        task = db.get(XiamenTask, task_id)
+        if log.status in scheduler.ACTIVE or (task and task.status in scheduler.ACTIVE):
+            raise HTTPException(409, "请先停止此任务，再删除日志")
+        db.delete(log)
         db.commit()
-        return {"success": True}
+        return {"success": True, "message": "日志已删除，已采集的优惠数据保留"}
 
 
 @router.get("/tasks/{task_id}/logs")
@@ -382,24 +413,46 @@ async def auto_login_config(body: AutoLoginConfig, user: User = Depends(auth.req
 
 
 @router.post("/browser/login")
-async def auto_login_test(user: User = Depends(auth.require_admin)):
+async def auto_login_test(body: AutoLoginConfig | None = None, user: User = Depends(auth.require_admin)):
+    if service.manual_login_active:
+        raise HTTPException(409, "正在处理登录，请等待当前登录操作结束")
+    service.manual_login_active = True
+    try:
+        return await manual_login(body)
+    finally:
+        service.manual_login_active = False
+
+
+async def manual_login(body):
     import browser_client
     if not browser_client.enabled():
         raise HTTPException(400, "服务器未启用浏览器模式")
-    if service.gate.lock.locked():
-        raise HTTPException(409, "请先停止任务并等待当前操作结束")
-    async with service.gate.lock:
+    # An explicit login action takes over the shared browser after the in-flight
+    # request finishes. Preserve progress and stop queued/scheduled repetitions.
+    with SessionLocal() as db:
+        db.query(XiamenTask).filter(XiamenTask.status.in_(scheduler.ACTIVE)).update(
+            {"stop_requested": 1, "status": "stopping", "enabled": 0, "next_run_at": None})
+        db.commit()
+    try:
+        await asyncio.wait_for(service.gate.lock.acquire(), timeout=120)
+    except TimeoutError:
+        raise HTTPException(409, "已请求暂停采集，但当前请求尚未结束，请稍后再点登录") from None
+    try:
         state = service.gate.state()
-        if state.get("cooldownUntil", 0) > service.time.time() and state.get("errorKind") == "risk":
-            raise HTTPException(409, "请先完成官网验证并等待限流冷却结束")
         try:
+            if body is not None and body.model_fields_set:
+                payload = body.model_dump(exclude={"password"})
+                payload["password"] = body.password.get_secret_value()
+                await browser_client.call("/login/config", payload)
             result = await browser_client.call("/login", {"manual": True})
         except Exception:
-            raise HTTPException(503, "登录服务不可用，请检查浏览器服务") from None
+            raise HTTPException(503, "无法发起登录，请检查账号密码和协议授权是否已保存，以及浏览器服务是否可用") from None
         if result.get("success") and state.get("errorKind") == "session":
             state.update(blocked=False, reason="", errorKind="")
             service.gate.save(state)
         return result
+    finally:
+        service.gate.lock.release()
 
 
 class SmsLoginIn(BaseModel):

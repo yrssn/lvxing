@@ -11,6 +11,7 @@ const recovering = ref(false)
 const recoveryMessage = ref('')
 const loginForm = reactive({ enabled: false, account: '', password: '', consent: false })
 const loginMessage = ref('')
+const loginResultType = ref('info')
 const smsCode = ref(''), smsMessage = ref('')
 let refreshTimer, refreshing = false
 async function submitSms() {
@@ -31,17 +32,22 @@ async function saveLogin(clear = false) {
     await apiXiamenLoginConfig({ ...loginForm, clear })
     loginForm.account = ''; loginForm.password = ''; loginForm.consent = false
     await refreshBrowser()
-    ElMessage.success(clear ? '已删除保存的账号密码' : '已保存，请点击测试自动登录验证')
+    ElMessage.success(clear ? '已删除保存的账号密码' : '已保存，请点击登录厦航')
   } catch (e) { ElMessage.error(e.message) }
   finally { browserBusy.value = false }
 }
 async function testLogin() {
-  browserBusy.value = true; loginMessage.value = '正在登录并验证，请稍候…'
+  const hasNewCredentials = !!(loginForm.account.trim() || loginForm.password)
+  if (hasNewCredentials && !loginForm.consent) return ElMessage.warning('请先确认官网协议及登录授权')
+  browserBusy.value = true; loginResultType.value = 'info'
+  loginMessage.value = '正在接管浏览器并登录；如有采集请求，先等待它结束。登录不会启动采集。'
   try {
-    const result = await apiXiamenLoginTest()
+    const result = await apiXiamenLoginTest(hasNewCredentials ? { ...loginForm } : {})
     loginMessage.value = result.message
+    loginResultType.value = result.success ? 'success' : 'warning'
+    loginForm.account = ''; loginForm.password = ''
     await refreshBrowser(); emit('saved')
-  } catch (e) { loginMessage.value = e.message }
+  } catch (e) { loginMessage.value = e.message; loginResultType.value = 'error' }
   finally { browserBusy.value = false }
 }
 async function resetWindow() {
@@ -107,7 +113,16 @@ async function save() {
     </div>
     <div v-if="state.collector === 'browser'">
       <el-alert title="服务器浏览器模式：由官网生成请求凭据，无需粘贴 Cookie 和 uds。" type="info" :closable="false" />
-      <p>先进入维护模式，通过 SSH 隧道打开远程浏览器，完成登录或验证码后交还自动采集。交还不代表登录已验证，请执行一次任务确认。</p>
+      <div v-if="isAdmin()" style="margin:20px 0">
+        <h3>厦航账号登录</h3>
+        <p>填写下方账号密码后点击登录，或使用已保存的账号。通常直接完成登录；官网要求短信验证时才显示验证码输入框。</p>
+        <el-button type="primary" :loading="browserBusy" :disabled="!browser.available || browser.sms?.waiting" @click="testLogin">{{ state.busy ? '暂停采集并登录厦航' : '登录厦航' }}</el-button>
+        <el-button @click="refreshBrowser(false)">刷新登录状态</el-button>
+        <p v-if="state.busy" class="hint">登录将暂停正在执行及排队的厦航任务，保留进度，等待当前请求结束后操作浏览器。登录完成后自行恢复任务。</p>
+        <el-alert v-if="loginMessage || browser.login?.message" :title="loginMessage || browser.login.message" :type="loginMessage ? loginResultType : browser.login?.status === 'failed' ? 'error' : browser.login?.status === 'verified' ? 'success' : 'info'" :closable="false" show-icon />
+        <p class="hint">登录和采集分别操作；登录不查询航班、不增加采集次数、不自动启动任务。登录状态表示最近一次验证结果。</p>
+      </div>
+      <p>需要图形验证或手动处理官网页面时，可进入登录维护并打开远程浏览器。</p>
       <p v-if="isAdmin()">浏览器：{{ !browser.available ? '未连接' : browser.busy ? '正在采集' : browser.maintenance ? '登录维护中' : '已交还采集' }}</p>
       <el-alert v-if="browser.lastError" :title="browser.lastError" type="warning" :closable="false" />
       <div v-if="isAdmin() && browser.sms?.waiting" style="margin:20px 0">
@@ -129,9 +144,9 @@ async function save() {
       </div>
       <p class="hint">远程浏览器默认只在服务器 127.0.0.1:6080 开放；连接方式见仓库 docs/server-browser.md。登录后需手动恢复已停用的定时任务。</p>
       <el-form v-if="isAdmin()" label-position="top" style="margin-top:24px" @submit.prevent="saveLogin()">
-        <h3>账号密码自动登录</h3>
-        <p class="hint">明确登录失效时自动尝试一次，验证成功后继续当前任务。遇到验证码、密码错误或登录失败会暂停，需进入远程浏览器处理。每次自动登录至少间隔 15 分钟。</p>
-        <el-form-item label="启用自动登录"><el-switch v-model="loginForm.enabled" :disabled="browserBusy" /></el-form-item>
+        <h3>会员账号设置</h3>
+        <p class="hint">手动登录无需开启自动重登。开启后，采集过程中明确登录失效会尝试重登一次；短信验证在本页填写，图形验证需要进入远程浏览器处理。</p>
+        <el-form-item label="采集掉线后自动重登"><el-switch v-model="loginForm.enabled" :disabled="browserBusy" /></el-form-item>
         <el-form-item label="白鹭卡号 / 证件号码 / 手机号">
           <el-input v-model="loginForm.account" autocomplete="off" :placeholder="browser.autoLogin?.configured ? `已保存 ${browser.autoLogin.accountHint}；留空保留` : '填写会员登录账号'" />
         </el-form-item>
@@ -142,12 +157,11 @@ async function save() {
           <el-checkbox v-model="loginForm.consent">我已阅读并同意官网会员手册和隐私通知，授权使用此账号自动登录</el-checkbox>
           <p class="hint"><a href="https://ffp.xiamenair.com/zh-cn/handbook" target="_blank" rel="noopener noreferrer">会员手册</a> · <a href="https://www.xiamenair.com/brandnew_CN/travel-transport-clause.html" target="_blank" rel="noopener noreferrer">隐私通知</a></p>
         </el-form-item>
-        <el-button type="primary" :disabled="state.busy || browserBusy || !browser.available" @click="saveLogin()">保存自动登录设置</el-button>
-        <el-button :disabled="state.busy || browserBusy || browser.sms?.waiting || !browser.autoLogin?.enabled" @click="testLogin">测试自动登录</el-button>
+        <el-button :disabled="state.busy || browserBusy || !browser.available" @click="saveLogin()">保存账号设置</el-button>
+        <el-button type="primary" :disabled="browserBusy || browser.sms?.waiting || !browser.available" @click="testLogin">{{ state.busy ? '暂停采集并登录厦航' : '登录厦航' }}</el-button>
         <el-button type="danger" plain :disabled="state.busy || browserBusy" @click="saveLogin(true)">删除已保存账号密码</el-button>
-        <p class="hint">密码加密保存，不回显。测试成功后可到任务页执行一次，已有任务仍需自行启用。</p>
+        <p class="hint">密码加密保存，不回显。登录成功后到任务页执行一次，定时任务仍需自行启用。</p>
         <el-alert v-if="browser.autoLogin?.needsAttention" title="自动登录需要检查，请确认配置或在远程浏览器完成验证后测试" type="warning" :closable="false" />
-        <el-alert v-if="loginMessage" :title="loginMessage" type="info" :closable="false" />
       </el-form>
     </div>
     <template v-else>

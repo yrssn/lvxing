@@ -125,6 +125,21 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AutoLoginTests(unittest.IsolatedAsyncioTestCase):
+    async def test_manual_login_works_with_automatic_retry_disabled(self):
+        await self.save(enabled=False)
+        with patch.object(worker, 'context', SimpleNamespace(pages=[object()])), \
+             patch.object(worker, 'perform_login', AsyncMock(return_value=True)) as login, \
+             patch.object(worker, 'lock', asyncio.Lock()):
+            self.assertFalse((await worker.login_once(manual=False))['success'])
+            self.assertTrue((await worker.login_once(manual=True))['success'])
+            login.assert_awaited_once()
+
+    async def test_login_failure_messages_do_not_echo_page_secrets(self):
+        page = SimpleNamespace(locator=lambda *args: SimpleNamespace(inner_text=AsyncMock(return_value='账号或密码错误 private-password 123456789')))
+        result = await worker.login_failure_reason(page)
+        self.assertIn('账号或密码错误', result)
+        self.assertNotIn('private-password', result)
+        self.assertNotIn('123456789', result)
     async def test_sms_is_bound_to_existing_page_and_success_clears_pending(self):
         page = SimpleNamespace(evaluate=AsyncMock(return_value="challenge"))
         challenge = {"id": "challenge", "page": page, "attempts": 0, "nextAttempt": 0}

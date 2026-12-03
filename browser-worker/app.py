@@ -21,6 +21,7 @@ lock = asyncio.Lock()
 context = None
 maintenance = True  # Restart always requires explicit operator handover.
 last_error = ""
+login_state = {"status": "unknown", "message": "尚未验证登录"}
 pending_sms = None  # Page-bound, in-memory only. Never persist an SMS code.
 LOGIN_URL = ("https://ecipuia.xiamenair.com/api/v1/oauth2/authorize?uia_type=st&lang=zh-cn"
              "&client_id=uiaweb_client&redirect_uri=https%3A%2F%2Fwww.xiamenair.com%2Fzh-cn%2Flogin-success.html")
@@ -122,6 +123,28 @@ async def has_sms_challenge(page):
         return False
 
 
+async def login_failure_reason(page):
+    """Map visible failures to fixed messages; never return raw page text/credentials."""
+    try:
+        text = await page.locator("body").inner_text(timeout=2000)
+        for patterns, message in [
+            (("密码错误", "密码不正确", "用户名或密码", "账号或密码"), "官网提示账号或密码错误，请修改后再登录"),
+            (("验证码错误", "验证码不正确", "验证码已过期", "验证码失效"), "官网提示验证码错误或过期，请检查短信验证码"),
+            (("页面停留过久", "页面已过期"), "官网登录页面已过期，请重新发起登录"),
+            (("账号已锁定", "账户锁定", "尝试次数过多", "操作过于频繁"), "官网限制了当前登录尝试，请稍后再试"),
+            (("滑动", "拖动滑块", "点击验证"), "官网要求图形验证，请在远程浏览器完成后恢复"),
+        ]:
+            if any(pattern in text for pattern in patterns):
+                return message
+        if await page.get_by_placeholder("请输入验证码", exact=True).is_visible():
+            return "官网要求额外验证，请查看远程浏览器；新设备短信验证可在系统中填写"
+    except Exception:
+        pass
+    if login_state.get("status") == "failed":
+        return login_state["message"]
+    return "未收到官网登录成功确认，请检查远程浏览器及服务器网络"
+
+
 async def sms_status():
     global pending_sms
     if context is None:
@@ -152,6 +175,7 @@ async def sms_status():
 
 async def perform_login(page, account, password, sms_code=None):
     """Use the ordinary official form; only a successful member response verifies login."""
+    global login_state
     verified = asyncio.Event()
     readers = set()
 
@@ -211,7 +235,10 @@ async def perform_login(page, account, password, sms_code=None):
                     return False
                 await asyncio.sleep(0.5)
             return False
-    except Exception:
+    except Exception as exc:
+        login_state = {"status": "failed", "message":
+                       "登录页面或验证响应超时，请检查服务器网络后重试" if "Timeout" in type(exc).__name__
+                       else "登录页面操作失败，请检查官网页面是否变化"}
         return False  # Never return Playwright errors: these can include filled values.
     finally:
         page.remove_listener("response", received)
@@ -222,7 +249,7 @@ async def perform_login(page, account, password, sms_code=None):
 
 
 async def login_once(manual=False):
-    global maintenance, last_error
+    global maintenance, last_error, login_state
     if lock.locked():
         raise HTTPException(409, "请等待当前操作结束")
     if (await sms_status()).get("waiting"):
@@ -230,8 +257,8 @@ async def login_once(manual=False):
     async with lock:
         try:
             value = load_credentials()
-            if not value.get("enabled") or not value.get("consent") or not value.get("password"):
-                return {"success": False, "message": "未启用账号密码自动登录"}
+            if (not manual and not value.get("enabled")) or not value.get("consent") or not value.get("password"):
+                return {"success": False, "message": "请先保存会员账号密码并确认登录授权；自动重登还需打开自动登录开关"}
             if value.get("needsAttention") and not manual:
                 return {"success": False, "message": "上次自动登录未成功，请在连接设置检查后手动测试"}
             if time.time() - value.get("lastAttempt", 0) < (60 if manual else 900):
@@ -241,18 +268,22 @@ async def login_once(manual=False):
             value.update(lastAttempt=time.time(), needsAttention=True)
             store_credentials(value)  # Crash/restart must not cause a password retry loop.
             maintenance = True
+            login_state = {"status": "logging_in", "message": "正在提交账号密码并验证官网登录"}
             ok = await perform_login(context.pages[0], value["account"], value["password"])
             if ok:
                 value["needsAttention"] = False
                 store_credentials(value)
                 maintenance, last_error = False, ""
-                return {"success": True, "message": "官网会员信息验证成功，已交还采集"}
+                login_state = {"status": "verified", "message": "最近一次官网登录验证成功", "verifiedAt": int(time.time())}
+                return {"success": True, "message": login_state["message"]}
             last_error = ("等待新设备短信验证，请到厦航连接设置填写手机收到的验证码"
                           if await has_sms_challenge(context.pages[0]) else
-                          "自动登录未通过验证；请查看远程浏览器，检查密码或完成人工验证码后再恢复")
+                          await login_failure_reason(context.pages[0]))
+            login_state = {"status": "sms_required" if await has_sms_challenge(context.pages[0]) else "failed", "message": last_error}
         except Exception:
             maintenance = True
             last_error = "自动登录配置或浏览器不可用，请检查配置及远程页面"
+            login_state = {"status": "failed", "message": last_error}
         return {"success": False, "message": last_error}
 
 
@@ -299,7 +330,7 @@ class SmsRequest(BaseModel):
 
 @app.post("/login/sms")
 async def submit_sms(body: SmsRequest):
-    global maintenance, last_error, pending_sms
+    global maintenance, last_error, pending_sms, login_state
     code = body.code.get_secret_value().strip()
     if not re.fullmatch(r"[0-9]{4,8}", code):
         raise HTTPException(400, "请输入 4–8 位数字短信验证码")
@@ -333,8 +364,10 @@ async def submit_sms(body: SmsRequest):
             except Exception:
                 pass  # Actual login success must not be discarded for a config IO error.
             maintenance, last_error = False, ""
+            login_state = {"status": "verified", "message": "最近一次登录验证成功；尚未启动采集", "verifiedAt": int(time.time())}
             return {"success": True, "message": "短信验证及官网登录验证成功，可回任务页继续执行；定时任务需手动启用"}
-        last_error = "短信验证尚未成功，请检查验证码是否正确或过期；页面已保留，可重新填写或进入远程浏览器检查"
+        last_error = await login_failure_reason(page)
+        login_state = {"status": "sms_required", "message": last_error}
         return {"success": False, "message": last_error}
 
 
@@ -382,7 +415,7 @@ async def reset_window():
 async def status():
     return {"available": context is not None, "maintenance": maintenance,
             "busy": lock.locked(), "lastError": last_error, "autoLogin": public_credentials(),
-            "sms": await sms_status()}
+            "sms": await sms_status(), "login": login_state}
 
 
 class Mode(BaseModel):

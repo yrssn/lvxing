@@ -85,7 +85,7 @@ onUnmounted(() => clearInterval(timer))
       <div class="status-line">
         <el-tag :type="state.configured && !state.blocked ? 'success' : 'warning'">{{ state.blocked ? '会话待更新' : state.configured ? (state.collector === 'browser' ? '浏览器模式' : '会话已配置') : '会话未配置' }}</el-tag>
         <el-tag v-if="state.cooldownUntil" type="danger">冷却至 {{ state.cooldownUntil.slice(0,19).replace('T',' ') }}</el-tag>
-        <el-tag v-else-if="state.busy" type="warning">正在等待 / 采集</el-tag>
+        <el-tag v-else-if="state.busy || state.loginBusy" type="warning">{{ state.loginBusy ? '正在处理账号登录' : '正在等待 / 采集' }}</el-tag>
         <span>串行查询 · 默认间隔 30–60 秒 · 每 10 次休息 3–5 分钟</span>
       </div>
       <el-alert v-if="state.blocked || state.cooldownUntil" :title="state.reason" type="warning" :closable="false" show-icon style="margin-top:14px" />

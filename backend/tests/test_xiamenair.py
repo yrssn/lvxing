@@ -246,9 +246,62 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         state = service.gate.state()
         state.update(errorKind='risk', cooldownUntil=service.time.time() + 3600)
         service.gate.save(state)
-        with patch('browser_client.enabled', return_value=True), patch('browser_client.call', AsyncMock()) as login:
-            self.assertEqual(self.client.post('/api/xiamenair/browser/login').status_code, 409)
-            login.assert_not_awaited()
+        with patch('browser_client.enabled', return_value=True), patch('browser_client.call', AsyncMock(return_value={'success': True})) as login:
+            self.assertEqual(self.client.post('/api/xiamenair/browser/login').status_code, 200)
+            login.assert_awaited_once_with('/login', {'manual': True})
+            self.assertEqual(service.gate.state()['cooldownUntil'], state['cooldownUntil'])
+
+    async def test_manual_login_stops_active_tasks_without_collecting(self):
+        task_id = self.task(status='running', enabled=1)
+        with patch('browser_client.enabled', return_value=True), patch('browser_client.call', AsyncMock(return_value={'success': True})) as login:
+            response = self.client.post('/api/xiamenair/browser/login', json={})
+            self.assertEqual(response.status_code, 200)
+            login.assert_awaited_once_with('/login', {'manual': True})
+        with self.sessions() as db:
+            task = db.get(XiamenTask, task_id)
+            self.assertEqual(task.stop_requested, 1)
+            self.assertEqual(task.enabled, 0)
+            self.assertEqual(db.query(XiamenQuery).count(), 0)
+
+    async def test_restart_enqueues_explicit_fresh_run(self):
+        task_id = self.task(status='idle')
+        with patch.object(scheduler, 'enqueue', return_value=True) as enqueue:
+            self.assertEqual(self.client.post(f'/api/xiamenair/tasks/{task_id}/restart').status_code, 200)
+            enqueue.assert_called_once_with(task_id, 'restart', controlled=True)
+        self.assertNotIn(task_id, scheduler._controls)
+
+    async def test_delete_log_requires_matching_task_and_preserves_quote(self):
+        task_id = self.task(status='idle')
+        with self.sessions() as db:
+            log = XiamenTaskLog(task_id=task_id, trigger_type='manual', status='blocked', started_at=service.now_cn(), total=1, completed=0, offer_count=0, detail=[])
+            db.add(log); db.commit(); log_id = log.id
+        self.assertEqual(self.client.delete(f'/api/xiamenair/tasks/{task_id + 1}/logs/{log_id}').status_code, 404)
+        self.assertEqual(self.client.delete(f'/api/xiamenair/tasks/{task_id}/logs/{log_id}').status_code, 200)
+        with self.sessions() as db:
+            self.assertIsNone(db.get(XiamenTaskLog, log_id))
+            self.assertIsNotNone(db.get(XiamenTask, task_id))
+
+    async def test_delete_active_task_waits_for_runner_completion(self):
+        task_id = self.task(status='running')
+        async def runner():
+            while True:
+                with self.sessions() as db:
+                    task = db.get(XiamenTask, task_id)
+                    if task.stop_requested:
+                        task.status = 'idle'; db.commit(); return
+                await asyncio.sleep(0)
+        job = asyncio.create_task(runner())
+        scheduler._jobs[task_id] = job
+        try:
+            result = await api.delete_task(task_id, User(id=1, is_admin=1))
+            self.assertTrue(result['success'])
+            self.assertTrue(job.done())
+            with self.sessions() as db:
+                self.assertIsNone(db.get(XiamenTask, task_id))
+        finally:
+            scheduler._jobs.pop(task_id, None)
+            if not job.done():
+                job.cancel()
 
     async def test_recover_clears_schema_error_preserves_count_and_interval(self):
         import browser_client

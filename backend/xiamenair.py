@@ -17,6 +17,7 @@ MAX_DAYS = 30
 MIN_DELAY = 30
 SESSION_KEY = "xiamenair_session"
 STATE_KEY = "xiamenair_rate_state"
+manual_login_active = False
 CN_TZ = timezone(timedelta(hours=8))
 
 
@@ -195,7 +196,7 @@ def public_settings():
         "collector": "browser" if browser_client.enabled() else "http",
         "updatedAt": session.get("updatedAt", ""), "dailyLimit": None,
         "todayCount": state.get("count", 0), "blocked": bool(state.get("blocked")),
-        "reason": state.get("reason", ""), "busy": gate.lock.locked(),
+        "reason": state.get("reason", ""), "busy": gate.lock.locked(), "loginBusy": manual_login_active,
         "cooldownUntil": datetime.fromtimestamp(state["cooldownUntil"], CN_TZ).isoformat() if state.get("cooldownUntil", 0) > time.time() else "",
         "nextAllowed": datetime.fromtimestamp(state["nextAllowed"], CN_TZ).isoformat() if state.get("nextAllowed", 0) > time.time() else "",
     }
