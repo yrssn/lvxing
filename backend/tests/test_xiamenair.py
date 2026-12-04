@@ -141,6 +141,11 @@ class GateTests(unittest.IsolatedAsyncioTestCase):
     async def test_batch_pause(self):
         for _ in range(11): await self.gate.send(self.ok)
         self.assertGreaterEqual(self.sent[10]-self.sent[9],180)
+    async def test_short_or_zero_request_interval(self):
+        start = self.clock.now
+        for delay in (0, 0, 3, 3):
+            await self.gate.send(self.ok, min_delay=delay, max_delay=delay)
+        self.assertEqual(self.sent, [start, start, start + 3, start + 6])
     async def test_custom_rest_persists_across_tasks_and_disabled_rest_keeps_interval(self):
         start = self.clock.now
         for _ in range(2):
@@ -544,7 +549,12 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         r=self.client.post('/api/xiamenair/tasks',json=body)
         self.assertEqual(r.status_code,200,r.text)
         task=r.json()['data'];self.assertEqual(task['routes'],[{'id':1,'dpt':'SHA','arr':'MEL'}]);self.assertFalse(task['enabled'])
-        for bad in ({'minDelaySec':0},{'daysCount':31},{'daysAhead':90,'daysCount':2},{'routeIds':[999]},{'routeIds':[3]}):
+        for low, high in ((0, 0), (1, 5)):
+            updated = self.client.put(f"/api/xiamenair/tasks/{task['id']}", json={**body, 'minDelaySec':low, 'maxDelaySec':high})
+            self.assertEqual(updated.status_code, 200, updated.text)
+            saved = self.client.get('/api/xiamenair/tasks').json()['data'][0]
+            self.assertEqual((saved['minDelaySec'], saved['maxDelaySec']), (low, high))
+        for bad in ({'minDelaySec':-1},{'maxDelaySec':-1},{'minDelaySec':5,'maxDelaySec':1},{'daysCount':31},{'daysAhead':90,'daysCount':2},{'routeIds':[999]},{'routeIds':[3]}):
             self.assertIn(self.client.post('/api/xiamenair/tasks',json={**body,**bad}).status_code,[400,422])
     async def test_task_rest_settings_persist_apply_and_survive_legacy_edits(self):
         body = {"name": "rest test", "routeIds": [1], "daysCount": 1}

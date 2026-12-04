@@ -54,8 +54,8 @@ class TaskIn(BaseModel):
     fixedDateTo: date | None = None
     intervalDays: int = Field(default=1, ge=1, le=30)
     timeOfDay: str = "09:00"
-    minDelaySec: int = Field(default=30, ge=30, le=3600)
-    maxDelaySec: int = Field(default=60, ge=30, le=3600)
+    minDelaySec: int = Field(default=30, ge=0, le=3600)
+    maxDelaySec: int = Field(default=60, ge=0, le=3600)
     restEvery: int = Field(default=10, ge=0, le=2147483647, strict=True)
     restMinSeconds: int = Field(default=180, ge=0, le=2147483647, strict=True)
     restMaxSeconds: int = Field(default=300, ge=0, le=2147483647, strict=True)
@@ -299,7 +299,7 @@ async def run_task(task_id: int, user: User = Depends(auth.get_current_user)):
             raise HTTPException(404, "任务不存在")
     if not scheduler.enqueue(task_id):
         raise HTTPException(409, "任务已经在排队或执行中")
-    return {"success": True, "message": "已排队；首次请求也会等待 30–60 秒或任务指定的更长间隔"}
+    return {"success": True, "message": "已排队，将按任务设置的请求间隔执行"}
 
 
 @router.post("/tasks/{task_id}/stop")

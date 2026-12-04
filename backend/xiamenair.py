@@ -16,7 +16,6 @@ from xiamen_parser import ResponseFormatError, parse_offers
 
 URL = "https://csapi-2a.xiamenair.com/offer/api/v3/offer/shopping"
 MAX_DAYS = 30
-MIN_DELAY = 30
 SESSION_KEY = "xiamenair_session"
 STATE_KEY = "xiamenair_rate_state"
 manual_login_active = False
@@ -160,7 +159,8 @@ class RequestGate:
         # 调用方须持锁；首次请求同样等待，多个任务不会各自突发请求。
         state = self.state()
         self.check(state)
-        lo, hi = max(MIN_DELAY, min_delay), max(MIN_DELAY, min_delay, max_delay)
+        lo = max(0, min_delay)
+        hi = max(lo, max_delay)
         until = max(state.get("nextAllowed", 0), self.clock() + self.uniform(lo, hi))
         state["nextAllowed"] = until
         self.save(state)
