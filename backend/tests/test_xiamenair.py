@@ -141,6 +141,16 @@ class GateTests(unittest.IsolatedAsyncioTestCase):
     async def test_batch_pause(self):
         for _ in range(11): await self.gate.send(self.ok)
         self.assertGreaterEqual(self.sent[10]-self.sent[9],180)
+    async def test_tenth_request_disconnect_still_counts_and_rests(self):
+        for _ in range(9):
+            await self.gate.send(self.ok)
+        disconnected = AsyncMock(side_effect=service.CollectionStopped("连接关闭", "transient_network"))
+        with self.assertRaises(service.CollectionStopped):
+            await self.gate.send(disconnected)
+        failed_at = self.clock.now
+        await self.gate.send(self.ok)
+        self.assertEqual(self.state["count"], 11)
+        self.assertGreaterEqual(self.sent[-1] - failed_at, 180)
     async def test_more_than_200_requests_allowed_and_count_survives_new_gate(self):
         self.state = {'day':service.datetime.fromtimestamp(self.clock.now, service.CN_TZ).date().isoformat(),'count':200}
         restored = service.RequestGate(load=lambda: copy.deepcopy(self.state), save=self.save,
@@ -225,6 +235,112 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(result['rowCount'], 0)
             self.assertEqual(fake_gate.send.await_count, 2)
             login.assert_awaited_once_with('/login', {'manual': False})
+
+    async def test_task_waits_for_login_then_continues_same_item(self):
+        tid = self.task(enabled=1, days_count=1)
+        clock = Clock()
+        gate = service.RequestGate(clock=lambda: clock.now, sleep=clock.sleep, uniform=lambda lo, hi: lo)
+        response = {"success": True, "code": 0, "result": {"odInfos": []}}
+        shopping = AsyncMock(side_effect=[httpx.Response(401, json={"code": 1001}), httpx.Response(200, json=response)])
+        attempts = []
+        async def login(path, body):
+            self.assertEqual((path, body), ("/login", {"manual": False}))
+            attempts.append(clock.now)
+            if len(attempts) == 1:
+                return {"success": False, "retryable": True, "retryAfter": 900,
+                        "reasonKind": "transient_before_submit", "message": "登录页已过期"}
+            return {"success": True}
+        with patch.object(service, "gate", gate), patch("browser_client.enabled", return_value=True), \
+             patch("browser_client.shopping", shopping), patch("browser_client.call", login):
+            await scheduler.run_task(tid, "manual")
+        self.assertEqual(attempts[1] - attempts[0], 900)
+        self.assertEqual(shopping.await_count, 2)
+        self.assertEqual(shopping.await_args_list[0], shopping.await_args_list[1])
+        self.assertEqual(gate.state()["count"], 2)
+        with self.sessions() as db:
+            log = db.query(XiamenTaskLog).one()
+            self.assertEqual((log.status, log.completed, len(log.detail)), ("success", 1, 1))
+            self.assertEqual(db.get(XiamenTask, tid).enabled, 1)
+
+    async def test_login_wait_is_cancellable_and_releases_gate(self):
+        tid = self.task(enabled=1, days_count=1)
+        clock = Clock()
+        gate = service.RequestGate(clock=lambda: clock.now, uniform=lambda lo, hi: lo)
+        async def sleep(seconds):
+            if not gate.lock.locked():
+                self.assertTrue(service.public_settings()["loginRetryAt"])
+                with self.sessions() as db:
+                    db.get(XiamenTask, tid).stop_requested = 1
+                    db.commit()
+            await clock.sleep(seconds)
+        gate.sleep = sleep
+        login = AsyncMock(return_value={"success": False, "retryable": True, "retryAfter": 900,
+                                        "reasonKind": "unconfirmed_after_submit", "message": "待复核"})
+        shopping = AsyncMock(return_value=httpx.Response(401, json={"code": 1001}))
+        with patch.object(service, "gate", gate), patch("browser_client.enabled", return_value=True), \
+             patch("browser_client.shopping", shopping), patch("browser_client.call", login):
+            await scheduler.run_task(tid, "manual")
+        login.assert_awaited_once()
+        shopping.assert_awaited_once()
+        self.assertIsNone(gate.login_retry_at)
+        with self.sessions() as db:
+            log = db.query(XiamenTaskLog).one()
+            self.assertEqual((log.status, log.completed), ("cancelled", 0))
+
+    async def test_cooldown_followed_by_transient_login_is_bounded(self):
+        tid = self.task(enabled=1, days_count=1)
+        clock = Clock()
+        gate = service.RequestGate(clock=lambda: clock.now, sleep=clock.sleep, uniform=lambda lo, hi: lo)
+        login = AsyncMock(side_effect=[
+            {"retryable": True, "reasonKind": kind, "retryAfter": 15, "message": "等待恢复"}
+            for kind in ("cooldown", "transient_before_submit", "transient_before_submit")
+        ])
+        shopping = AsyncMock(return_value=httpx.Response(401, json={"code": 1001}))
+        with patch.object(service, "gate", gate), patch("browser_client.enabled", return_value=True), \
+             patch("browser_client.shopping", shopping), patch("browser_client.call", login):
+            await scheduler.run_task(tid, "manual")
+        self.assertEqual(login.await_count, 3)
+        shopping.assert_awaited_once()
+        with self.sessions() as db:
+            log = db.query(XiamenTaskLog).one()
+            self.assertEqual((log.status, log.completed), ("blocked", 0))
+            self.assertIn("自动恢复登录后仍未成功", log.message)
+
+    async def test_task_resume_can_recheck_legacy_login_block(self):
+        tid = self.task(days_count=1)
+        clock = Clock()
+        gate = service.RequestGate(clock=lambda: clock.now, sleep=clock.sleep, uniform=lambda lo, hi: lo)
+        gate.fail(gate.state(), "session", "上次自动登录未成功，请在连接设置检查后手动测试")
+        response = {"success": True, "code": 0, "result": {"odInfos": []}}
+        shopping = AsyncMock(return_value=httpx.Response(200, json=response))
+        login = AsyncMock(return_value={"success": True})
+        with patch.object(service, "gate", gate), patch("browser_client.enabled", return_value=True), \
+             patch("browser_client.shopping", shopping), patch("browser_client.call", login):
+            await scheduler.run_task(tid, "manual")
+        login.assert_awaited_once_with("/login", {"manual": False})
+        shopping.assert_awaited_once()
+        self.assertFalse(gate.state()["blocked"])
+
+    async def test_task_never_retries_a_challenge_or_unclassified_login_failure(self):
+        for failure in ({"reasonKind": "sms_required", "message": "等待短信验证", "retryable": False},
+                        {"message": "请进入远程浏览器检查"}):
+            with self.subTest(failure=failure):
+                tid = self.task(days_count=1)
+                clock = Clock()
+                gate = service.RequestGate(clock=lambda: clock.now, sleep=clock.sleep, uniform=lambda lo, hi: lo)
+                gate.save({})
+                shopping = AsyncMock(return_value=httpx.Response(401, json={"code": 1001}))
+                login = AsyncMock(return_value=failure)
+                with patch.object(service, "gate", gate), patch("browser_client.enabled", return_value=True), \
+                     patch("browser_client.shopping", shopping), patch("browser_client.call", login):
+                    await scheduler.run_task(tid, "manual")
+                login.assert_awaited_once()
+                shopping.assert_awaited_once()
+                self.assertIsNone(gate.login_retry_at)
+                with self.sessions() as db:
+                    log = db.query(XiamenTaskLog).filter_by(task_id=tid).one()
+                    self.assertEqual(log.status, "blocked")
+                    self.assertIn(failure["message"], log.message)
 
     async def test_auto_login_never_retries_risk_uds_or_repeated_auth_failure(self):
         for message, kind, expected_login in [('限流', 'risk', 0), ('uds 缺失', 'session', 0), ('厦航要求重新认证', 'session', 1)]:
@@ -494,6 +610,44 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         with self.sessions() as s:
             t=s.get(XiamenTask,tid);self.assertEqual(t.enabled,0);self.assertIsNone(t.next_run_at)
             log=s.query(XiamenTaskLog).one();self.assertEqual(log.status,'blocked');self.assertEqual(len(log.detail),1)
+    async def test_transport_retries_same_item_then_skips_only_exhausted_item(self):
+        tid = self.task(enabled=1, days_count=3)
+        disconnected = service.CollectionStopped("net::ERR_CONNECTION_CLOSED", "transient_network")
+        result = {"queryId": 1, "rowCount": 2, "cached": False, "message": "成功"}
+        collect = AsyncMock(side_effect=[disconnected, result, disconnected, disconnected, disconnected, result])
+        with patch.object(service, "collect", collect):
+            await scheduler.run_task(tid, "schedule")
+        dates = [call.args[2] for call in collect.await_args_list]
+        with self.sessions() as db:
+            task = db.get(XiamenTask, tid)
+            days = scheduler.task_dates(task)
+            self.assertEqual(dates, [days[0], days[0], days[1], days[1], days[1], days[2]])
+            log = db.query(XiamenTaskLog).one()
+            self.assertEqual((log.status, log.completed, log.offer_count, task.enabled), ("success", 3, 4, 1))
+            first, skipped, last = log.detail
+            self.assertEqual(first["retryCount"], 1)
+            self.assertTrue(skipped["skipped"])
+            self.assertEqual(skipped["retryCount"], 2)
+            self.assertIn("ERR_CONNECTION_CLOSED", skipped["error"])
+            self.assertNotIn("rowCount", skipped)
+            self.assertNotIn("queryId", skipped)
+            self.assertNotIn("retryCount", last)
+            self.assertIn("跳过 1 条", log.message)
+
+    async def test_stop_during_transport_failure_prevents_next_attempt(self):
+        tid = self.task()
+        async def disconnect(*args, **kwargs):
+            with self.sessions() as db:
+                db.get(XiamenTask, tid).stop_requested = 1
+                db.commit()
+            raise service.CollectionStopped("连接关闭", "transient_network")
+        collect = AsyncMock(side_effect=disconnect)
+        with patch.object(service, "collect", collect):
+            await scheduler.run_task(tid, "manual")
+        collect.assert_awaited_once()
+        with self.sessions() as db:
+            log = db.query(XiamenTaskLog).one()
+            self.assertEqual((log.status, log.completed), ("cancelled", 0))
     async def test_resume_only_unfinished_dates_on_same_day(self):
         tid=self.task()
         with self.sessions() as session:

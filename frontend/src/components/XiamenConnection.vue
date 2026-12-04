@@ -145,12 +145,12 @@ async function save() {
         <el-button @click="refreshBrowser">刷新浏览器状态</el-button>
         <el-button :disabled="state.busy || browserBusy || !browser.available" @click="resetWindow">重置浏览器窗口</el-button>
       </div>
-      <p v-if="endpoint === 'server'" class="hint">远程浏览器地址：127.0.0.1:6080；连接方式见 docs/server-browser.md。登录后手动恢复任务。</p>
-      <p v-else class="hint">直接在本机弹出的浏览器操作，完成后交还采集；登录后手动恢复任务。</p>
+      <p v-if="endpoint === 'server'" class="hint">远程浏览器连接方式见 docs/server-browser.md。手动维护完成后交还采集，再续跑已暂停的任务。</p>
+      <p v-else class="hint">在本机专用浏览器完成验证后交还采集，再续跑已暂停的任务。</p>
       <el-collapse v-if="isAdmin()" style="margin-top:24px"><el-collapse-item title="会员账号设置" name="account">
       <el-form label-position="top" @submit.prevent="saveLogin()">
         <h3>会员账号设置</h3>
-        <p class="hint">手动登录无需开启自动重登。开启后，采集过程中明确登录失效会尝试重登一次；短信验证在本页填写，图形验证需要进入远程浏览器处理。</p>
+        <p class="hint">开启后，采集中登录失效会自动重登。临时故障最多再试一次，两次自动登录至少间隔 15 分钟。若密码可能已提交，只复核登录状态。</p>
         <el-form-item label="采集掉线后自动重登"><el-switch v-model="loginForm.enabled" :disabled="browserBusy" /></el-form-item>
         <el-form-item label="白鹭卡号 / 证件号码 / 手机号">
           <el-input v-model="loginForm.account" autocomplete="off" :placeholder="browser.autoLogin?.configured ? `已保存 ${browser.autoLogin.accountHint}；留空保留` : '填写会员登录账号'" />
@@ -165,8 +165,8 @@ async function save() {
         <el-button :disabled="state.busy || browserBusy || !browser.available" @click="saveLogin()">保存账号设置</el-button>
         <el-button type="primary" :disabled="browserBusy || browser.sms?.waiting || !browser.available" @click="testLogin">{{ state.busy ? '暂停采集并登录厦航' : '登录厦航' }}</el-button>
         <el-button type="danger" plain :disabled="state.busy || browserBusy" @click="saveLogin(true)">删除已保存账号密码</el-button>
-        <p class="hint">密码加密保存，不回显。登录成功后到任务页执行一次，定时任务仍需自行启用。</p>
-        <el-alert v-if="browser.autoLogin?.needsAttention" title="自动登录需要检查，请确认配置或在远程浏览器完成验证后测试" type="warning" :closable="false" />
+        <p class="hint">密码加密保存。手动登录成功后可续跑已暂停的任务，定时任务需自行启用。</p>
+        <el-alert v-if="browser.autoLogin?.needsAttention" :title="browser.autoLogin.message || '请检查会员账号设置和官网验证提示后再登录'" type="warning" :closable="false" />
       </el-form>
       </el-collapse-item></el-collapse>
     </div>

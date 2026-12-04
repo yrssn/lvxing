@@ -12,6 +12,7 @@ router = APIRouter(prefix="/api/xiamenair/local", tags=["local-browser"])
 pending = {}
 last_seen = 0
 owner = ""
+pairing_revision = 0
 KEY = "xiamen_local_browser"
 
 
@@ -43,14 +44,21 @@ async def settings(user=Depends(auth.require_admin)):
 
 @router.post("/pair")
 async def pair(user=Depends(auth.require_admin)):
-    global owner, last_seen
+    global owner, last_seen, pairing_revision
     from xiamenair import write_setting
-    idle()
+    if online() and any(item["path"] != "/status" and not item["future"].done() for item in pending.values()):
+        raise HTTPException(409, "本机正在处理采集或登录操作，请等本次操作结束后再更换密钥")
     cfg = config()
     key = secrets.token_urlsafe(32)
     cfg["keyHash"] = hashlib.sha256(key.encode()).hexdigest()
     write_setting(KEY, cfg)
+    pairing_revision += 1
     owner, last_seen = "", 0
+    # A newly paired client must never receive the previous client's commands.
+    for item in pending.values():
+        if not item["future"].done():
+            item["future"].set_exception(HTTPException(503, "连接密钥已更换，请使用新密钥连接本地采集端"))
+    pending.clear()
     return {"key": key}
 
 
@@ -76,11 +84,13 @@ async def mode(body: Mode, user=Depends(auth.require_admin)):
     return {"success": True}
 
 
-def authenticate(authorization: str = Header(default=""), x_worker_id: str = Header(default="")):
+async def authenticate(authorization: str = Header(default=""), x_worker_id: str = Header(default="")):
     global owner, last_seen
-    expected = config().get("keyHash", "")
+    revision = pairing_revision
+    expected = (await asyncio.to_thread(config)).get("keyHash", "")
     token = authorization.removeprefix("Bearer ")
-    if not expected or not secrets.compare_digest(hashlib.sha256(token.encode()).hexdigest(), expected):
+    if (revision != pairing_revision or not expected
+            or not secrets.compare_digest(hashlib.sha256(token.encode()).hexdigest(), expected)):
         raise HTTPException(401, "连接密钥无效，请重新配对")
     if not x_worker_id or len(x_worker_id) > 128:
         raise HTTPException(400, "缺少执行端标识")

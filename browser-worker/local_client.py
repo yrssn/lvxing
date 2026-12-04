@@ -62,6 +62,11 @@ def saved_server(data_dir):
     return _settings(Path(data_dir)).get("server", "")
 
 
+def has_unbound_pairing(data_dir, server):
+    cfg = _settings(Path(data_dir))
+    return bool(cfg.get("key") and not cfg.get("sshTarget") and cfg.get("server") == server)
+
+
 def _save_settings(data_dir, cfg):
     path = data_dir / "connection.json"
     stream = NamedTemporaryFile(mode="w", encoding="utf-8", dir=data_dir, delete=False)
@@ -194,12 +199,15 @@ async def _poll(remote, local, base, notify):
 
 
 async def connect(server, key, *, data_dir=None, headless=True, browser_path=None, notify=lambda state, message: None,
-                  worker_id=None):
+                  worker_id=None, ssh_target="", reuse_unbound=False):
     """Run one session. Cancel and await this coroutine to close the browser and transports."""
     data_dir = Path(data_dir or default_data_dir()).resolve()
     server = normalize_server(server)
     cfg = _settings(data_dir)
-    key = key.strip() or (cfg.get("key", "") if cfg.get("server", "").rstrip("/") == server else "")
+    same_server = cfg.get("server", "").rstrip("/") == server
+    previous_target = cfg.get("sshTarget", "")
+    same_target = previous_target == ssh_target or (not previous_target and reuse_unbound)
+    key = key.strip() or (cfg.get("key", "") if same_server and same_target else "")
     if not key or not key.isascii() or any(not 33 <= ord(c) <= 126 for c in key):
         raise ClientError("请填写此服务器的连接密钥。")
     executable = _browser_path(browser_path)
@@ -216,7 +224,7 @@ async def connect(server, key, *, data_dir=None, headless=True, browser_path=Non
             except (ValueError, AttributeError):
                 raise ClientError("网址未返回本地采集服务，请填写系统服务器首页网址。") from None
             data_dir.mkdir(parents=True, exist_ok=True)
-            cfg.update(server=server, key=key)
+            cfg.update(server=server, key=key, sshTarget=ssh_target)
             _save_settings(data_dir, cfg)
             notify("connecting", "连接已验证，正在启动本机专用浏览器。")
             import app as worker

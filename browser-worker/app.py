@@ -6,6 +6,7 @@ import secrets
 import base64
 import hashlib
 import json
+import math
 import time
 from pathlib import Path
 from contextlib import asynccontextmanager
@@ -17,9 +18,18 @@ from pydantic import BaseModel, Field, SecretStr
 
 HOME = "https://www.xiamenair.com/zh-cn/"
 SHOPPING_HOST = "csapi-2a.xiamenair.com"
+TRANSIENT_NETWORK_ERRORS = {
+    "net::ERR_CONNECTION_CLOSED",
+    "net::ERR_CONNECTION_RESET",
+    "net::ERR_NETWORK_CHANGED",
+}
 lock = asyncio.Lock()
 context = None
 maintenance = True  # Restart always requires explicit operator handover.
+operator_maintenance = True
+AUTO_LOGIN_INTERVAL = 900
+MANUAL_LOGIN_INTERVAL = 60
+RETRYABLE_LOGIN_FAILURES = {"transient_before_submit", "unconfirmed_after_submit"}
 last_error = ""
 login_state = {"status": "unknown", "message": "尚未验证登录"}
 query_state = {"success": False}
@@ -62,7 +72,10 @@ def public_credentials():
         account = value.get("account", "")
         return {"enabled": bool(value.get("enabled")), "configured": bool(value.get("password")),
                 "accountHint": account[:2] + "***" + account[-2:] if len(account) > 4 else "***" if account else "",
-                "needsAttention": bool(value.get("needsAttention"))}
+                "needsAttention": bool(value.get("needsAttention")),
+                "reasonKind": value.get("loginFailureKind", ""),
+                "message": value.get("loginFailureMessage", ""),
+                "retryAfter": auto_login_delay(value) if value.get("loginFailureKind") in RETRYABLE_LOGIN_FAILURES else 0}
     except Exception:
         return {"enabled": False, "configured": False, "needsAttention": True,
                 "message": "自动登录配置无法解密，请重新填写账号密码并保存"}
@@ -74,6 +87,21 @@ class LoginConfig(BaseModel):
     password: SecretStr = SecretStr("")
     consent: bool = False
     clear: bool = False
+
+
+def auto_login_delay(value):
+    return max(0, math.ceil(value.get("lastAttempt", 0) + AUTO_LOGIN_INTERVAL - time.time()))
+
+
+def failed_login(kind, message, retry_after=None):
+    return {"success": False, "message": message, "reasonKind": kind,
+            "retryable": retry_after is not None, "retryAfter": retry_after or 0}
+
+
+def clear_login_failure(value):
+    value["needsAttention"] = False
+    value.pop("loginFailureKind", None)
+    value.pop("loginFailureMessage", None)
 
 
 async def save_login_config(body: LoginConfig):
@@ -95,9 +123,13 @@ async def save_login_config(body: LoginConfig):
             raise HTTPException(400, "启用前请填写账号密码并确认官网协议及自动登录授权")
         if len(password) > 512:
             raise HTTPException(400, "密码长度超出范围")
-        store_credentials({"enabled": body.enabled, "account": account, "password": password,
-                           "consent": body.consent, "needsAttention": False,
-                           "lastAttempt": old.get("lastAttempt", 0)})
+        value = {"enabled": body.enabled, "account": account, "password": password,
+                 "consent": body.consent, "needsAttention": False, "lastAttempt": old.get("lastAttempt", 0)}
+        if account == old.get("account") and password == old.get("password"):
+            for key in ("needsAttention", "loginFailureKind", "loginFailureMessage"):
+                if key in old:
+                    value[key] = old[key]
+        store_credentials(value)
         return public_credentials()
 
 
@@ -119,31 +151,56 @@ async def has_sms_challenge(page):
             return False
         text = await page.locator("body").inner_text(timeout=2000)
         return ("新设备" in text and "已发送验证码" in text
-                and await page.get_by_placeholder("请输入验证码", exact=True).is_visible())
+                and await page.get_by_placeholder("请输入验证码", exact=True).locator("visible=true").count() == 1)
     except Exception:
         return False
 
 
-async def login_failure_reason(page):
-    """Map visible failures to fixed messages; never return raw page text/credentials."""
+async def visible_login_issue(page):
+    """Read only displayed messages and return fixed, credential-free text."""
     try:
-        text = await page.locator("body").inner_text(timeout=2000)
-        for patterns, message in [
-            (("密码错误", "密码不正确", "用户名或密码", "账号或密码"), "官网提示账号或密码错误，请修改后再登录"),
-            (("验证码错误", "验证码不正确", "验证码已过期", "验证码失效"), "官网提示验证码错误或过期，请检查短信验证码"),
-            (("页面停留过久", "页面已过期"), "官网登录页面已过期，请重新发起登录"),
-            (("账号已锁定", "账户锁定", "尝试次数过多", "操作过于频繁"), "官网限制了当前登录尝试，请稍后再试"),
-            (("滑动", "拖动滑块", "点击验证"), "官网要求图形验证，请在远程浏览器完成后恢复"),
-        ]:
+        text = await page.locator("body").inner_text(timeout=1500)
+        issues = (
+            (("密码错误", "密码不正确", "用户名或密码", "账号或密码"), "credentials", "官网提示账号或密码错误，请修改后再登录"),
+            (("验证码错误", "验证码不正确", "验证码已过期", "验证码失效"), "sms_invalid", "官网提示验证码错误或过期，请检查验证码"),
+            (("账号已锁定", "账户锁定", "尝试次数过多", "操作过于频繁"), "restricted", "官网限制了当前登录尝试，请稍后处理"),
+            (("拖动滑块", "滑动验证", "点击验证", "图形验证"), "captcha", "官网要求图形验证，请在浏览器完成后恢复"),
+            (("页面停留过久", "页面已过期"), "expired", "官网登录页面已过期"),
+        )
+        for patterns, kind, message in issues:
             if any(pattern in text for pattern in patterns):
-                return message
-        if await page.get_by_placeholder("请输入验证码", exact=True).is_visible():
-            return "官网要求额外验证，请查看远程浏览器；新设备短信验证可在系统中填写"
+                return kind, message
+        if await has_sms_challenge(page):
+            return "sms_required", "等待新设备短信验证，请在系统中填写验证码"
+        if await page.get_by_placeholder("请输入验证码", exact=True).locator("visible=true").count():
+            return "captcha", "官网要求额外验证，请查看登录页面"
     except Exception:
         pass
-    if login_state.get("status") == "failed":
-        return login_state["message"]
-    return "未收到官网登录成功确认，请检查远程浏览器及服务器网络"
+    return None
+
+
+async def classify_login_failure(page):
+    # perform_login may have selected a different, already-open login tab.
+    pages = list(reversed(context.pages)) if context is not None else []
+    expired = None
+    for candidate in [page] + [p for p in pages if p != page and is_login_url(p.url)]:
+        issue = await visible_login_issue(candidate)
+        if issue:
+            kind, message = issue
+            if kind == "expired":
+                expired = message
+            else:
+                return ("sms_required" if kind == "sms_required" else "manual"), message
+    if login_state.get("kind") and login_state.get("status") in ("failed", "sms_required"):
+        kind = login_state["kind"]
+        return (kind if kind in RETRYABLE_LOGIN_FAILURES or kind == "sms_required" else "manual"), login_state["message"]
+    if expired:
+        return ("unconfirmed_after_submit" if login_state.get("submitted") else "transient_before_submit"), expired
+    return "manual", "未收到官网登录成功确认，请检查登录页面和网络"
+
+
+async def login_failure_reason(page):
+    return (await classify_login_failure(page))[1]
 
 
 async def sms_status():
@@ -174,15 +231,74 @@ async def sms_status():
             "attemptsLeft": max(0, 3 - pending_sms["attempts"])}
 
 
-async def perform_login(page, account, password, sms_code=None):
-    """Use the ordinary official form; only a successful member response verifies login."""
-    global login_state
+class LoginFormError(Exception):
+    """A fixed message suitable for display. Never include raw DOM text."""
+    def __init__(self, kind, message):
+        super().__init__(message)
+        self.kind = kind
+
+
+AGREEMENT_CONTROL = 'input[type="checkbox"], [role="checkbox"]'
+# Map a checkbox to the visible terms paragraph. Avoid matching another checkbox
+# just because both controls are somewhere inside the same login panel.
+AGREEMENT_LABEL = r"""el => {
+    const matches = node => {
+        if (!node || !node.getClientRects().length) return false;
+        const text = node.innerText || '';
+        return /同意/.test(text) && /会员手册|隐私通知|隐私政策/.test(text);
+    };
+    const labelled = (el.getAttribute('aria-labelledby') || '').split(/\s+/)
+        .map(id => document.getElementById(id)).filter(Boolean);
+    for (const label of [...(el.labels || []), ...labelled])
+        if (matches(label)) return label;
+    if (/同意/.test(el.getAttribute('aria-label') || '') &&
+        /会员手册|隐私通知|隐私政策/.test(el.getAttribute('aria-label'))) return el;
+    for (let node = el; node && !node.matches('form,body,html'); node = node.parentElement) {
+        if (node.querySelectorAll('input[type=checkbox],[role=checkbox]').length > 1 ||
+            node.querySelector('input[type=password]')) break;
+        if (matches(node)) return node;
+    }
+    return null;
+}"""
+
+
+async def confirm_login_agreement(panel, consent):
+    controls = panel.locator(AGREEMENT_CONTROL)
+    matches = []
+    for control in await controls.element_handles():
+        label = (await control.evaluate_handle(AGREEMENT_LABEL)).as_element()
+        if label is not None:
+            matches.append((control, label))
+    if len(matches) != 1:
+        raise LoginFormError("manual", "无法唯一识别官网会员协议选框，请检查当前登录表单")
+    control, label = matches[0]
+    if await control.is_checked():
+        return
+    if not consent:
+        raise LoginFormError("manual", "尚未授权勾选官网会员协议")
+    try:
+        if await control.is_visible():
+            await control.check(timeout=1800)
+    except Exception:
+        pass
+    # Styled inputs may be hidden or covered. Click the visible label only
+    # after checking that the first action hasn't already selected it.
+    if not await control.is_checked():
+        try:
+            await label.click(timeout=1800)
+        except Exception:
+            pass
+    if not await control.is_checked():
+        raise LoginFormError("transient_before_submit", "会员协议未确认勾选，本次未提交登录")
+
+
+@asynccontextmanager
+async def member_verified(page):
+    """Listen only to this login page and its own popup, on official API origins."""
     verified = asyncio.Event()
     readers = set()
 
     async def inspect(response):
-        if not is_member_response(response):
-            return
         try:
             data = await response.json()
             result = data.get("result")
@@ -192,101 +308,248 @@ async def perform_login(page, account, password, sms_code=None):
             pass
 
     def received(response):
-        job = asyncio.create_task(inspect(response))
-        readers.add(job)
-        job.add_done_callback(readers.discard)
+        if is_member_response(response):
+            job = asyncio.create_task(inspect(response))
+            readers.add(job)
+            job.add_done_callback(readers.discard)
 
+    listened = [page]
+    def popup(child):
+        listened.append(child)
+        child.on("response", received)
+    page.on("popup", popup)
     page.on("response", received)
     try:
-        async with asyncio.timeout(85):
-            await page.bring_to_front()
-            if sms_code is not None:
-                # Continue the existing challenge. Do not navigate or resend SMS.
-                if not await has_sms_challenge(page):
-                    return False
-                await page.get_by_placeholder("请输入验证码", exact=True).fill(sms_code, timeout=5000)
-                await page.get_by_role("button", name="登录", exact=True).click(timeout=5000)
-                await asyncio.wait_for(verified.wait(), timeout=40)
-                return True
-            await page.goto(LOGIN_URL, wait_until="commit", timeout=30000)
-            form = page.get_by_placeholder("请输入白鹭卡号/证件号码/手机号", exact=True)
-            for _ in range(40):
-                if verified.is_set():
-                    return True
-                if is_login_url(page.url) and await form.is_visible():
-                    break
-                await asyncio.sleep(0.5)
-            else:
-                return False
-            await page.get_by_text("会员登录", exact=True).click(timeout=5000)
-            # Recheck trusted origin immediately before filling secrets.
-            if not is_login_url(page.url):
-                return False
-            await form.fill(account, timeout=5000)
-            await page.get_by_placeholder("请输入密码", exact=True).fill(password, timeout=5000)
-            if await page.get_by_placeholder("请输入验证码", exact=True).is_visible():
-                return False
-            await page.locator('input[type="checkbox"]:visible').check(timeout=5000)
-            await page.get_by_role("button", name="登录", exact=True).click(timeout=5000)
-            # Never solve a challenge or submit twice. Leave failures visible in noVNC.
-            for _ in range(80):
-                if verified.is_set():
-                    return True
-                if await has_sms_challenge(page):
-                    return False
-                await asyncio.sleep(0.5)
-            return False
-    except Exception as exc:
-        login_state = {"status": "failed", "message":
-                       "登录页面或验证响应超时，请检查服务器网络后重试" if "Timeout" in type(exc).__name__
-                       else "登录页面操作失败，请检查官网页面是否变化"}
-        return False  # Never return Playwright errors: these can include filled values.
+        yield verified
     finally:
-        page.remove_listener("response", received)
+        page.remove_listener("popup", popup)
+        for observed in listened:
+            observed.remove_listener("response", received)
         for job in list(readers):
             job.cancel()
         if readers:
             await asyncio.gather(*readers, return_exceptions=True)
 
 
+async def verify_existing_login(page):
+    # Operator may still be using a verification or SMS page. Keep it intact.
+    async def blocked():
+        for candidate in page.context.pages:
+            if is_login_url(candidate.url):
+                issue = await visible_login_issue(candidate)
+                if issue and issue[0] != "expired":
+                    return True
+        return False
+    try:
+        async with asyncio.timeout(25):
+            if await blocked():
+                return False
+            probe = await page.context.new_page()
+            try:
+                async with member_verified(probe) as verified:
+                    await probe.goto(HOME, wait_until="commit", timeout=15000)
+                    await asyncio.wait_for(verified.wait(), timeout=8)
+                    return not await blocked()
+            finally:
+                await probe.close()
+    except Exception:
+        return False
+
+
+ACCOUNT_SELECTOR = 'input[placeholder="请输入白鹭卡号/证件号码/手机号"]:visible'
+
+
+async def submit_panel(field):
+    """Closest common ancestor containing the password / submit action."""
+    panel = field.locator("xpath=ancestor::*[.//button[normalize-space(.)='登录'] "
+                          "or .//input[@type='submit' and @value='登录'] "
+                          "or .//*[normalize-space(text())='登录']][1]")
+    if await panel.count() != 1:
+        raise LoginFormError("manual", "未找到会员登录表单，请检查官网页面")
+    return panel
+
+
+async def find_member_page(page, verified):
+    if not is_login_url(page.url):
+        await page.goto(LOGIN_URL, wait_until="commit", timeout=25000)
+    for _ in range(32):
+        if verified.is_set():
+            return None
+        if is_login_url(page.url):
+            if await page.locator(ACCOUNT_SELECTOR).count() == 1:
+                return page
+            # The phone tab can be selected initially; switch before waiting on
+            # the password field, which is hidden until the member tab is active.
+            tab = page.get_by_text("会员登录", exact=True).locator("visible=true")
+            if await tab.count() == 1:
+                await tab.click(timeout=3000)
+                await page.locator(ACCOUNT_SELECTOR).wait_for(timeout=4000)
+                return page
+        await asyncio.sleep(0.35)
+    raise LoginFormError("transient_before_submit", "未加载出官网会员登录表单，本次未提交")
+
+
+async def perform_login(page, account, password, sms_code=None, *, consent=False, refresh_form=False):
+    global login_state
+    submitted = False
+    def fail(kind, message):
+        global login_state
+        login_state = {"status": "sms_required" if kind == "sms_required" else "failed",
+                       "kind": kind, "message": message, "submitted": submitted}
+        return False
+    try:
+        async with asyncio.timeout(85):
+            issue = None
+            if sms_code is None:
+                if consent is not True:
+                    return fail("manual", "请先确认官网会员协议并授权登录")
+                official = [p for p in reversed(page.context.pages) if is_login_url(p.url)]
+                if official:
+                    page = official[0]
+                    for candidate in official:
+                        issue = await visible_login_issue(candidate)
+                        if issue and (issue[0] in ("sms_required", "sms_invalid", "captcha", "restricted")
+                                      or (refresh_form and issue[0] == "credentials")):
+                            return fail(*issue)
+                    for candidate in official:
+                        if await candidate.locator(ACCOUNT_SELECTOR).count() == 1:
+                            page = candidate
+                            break
+                    issue = await visible_login_issue(page)
+            elif not await has_sms_challenge(page):
+                return fail("manual", "短信验证页面已变化，请刷新登录状态")
+            async with member_verified(page) as verified:
+                if sms_code is None:
+                    if is_login_url(page.url) and (refresh_form or (issue and issue[0] == "expired")):
+                        await page.goto(LOGIN_URL, wait_until="commit", timeout=25000)
+                    target = await find_member_page(page, verified)
+                    if target is None:
+                        return True
+                    page = target
+                # Element handles bind to this document; a redirect cannot
+                # cause a locator to fill a new document with the same fields.
+                if not is_login_url(page.url):
+                    return fail("manual", "未识别厦航会员登录页面，已停止填写")
+                account_field = page.locator(ACCOUNT_SELECTOR)
+                active_field = account_field if sms_code is None else page.locator('input[placeholder="请输入验证码"]:visible')
+                if await active_field.count() != 1:
+                    return fail("manual", "无法唯一识别当前会员验证表单")
+                panel = await submit_panel(active_field)
+                password_field = panel.locator('input[type="password"]:visible')
+                sms_field = panel.locator('input[placeholder="请输入验证码"]:visible')
+                if sms_code is None and await sms_field.count():
+                    return fail(*((await visible_login_issue(page)) or ("manual", "当前页面要求验证，请人工处理")))
+                if sms_code is None and await password_field.count() != 1:
+                    return fail("manual", "未识别官网会员登录密码栏")
+                submit = panel.get_by_role("button", name="登录", exact=True)
+                if not await submit.count():
+                    submit = panel.get_by_text("登录", exact=True).locator("visible=true")
+                if await submit.count() != 1:
+                    return fail("manual", "无法唯一识别官网表单的登录按钮")
+                button = await submit.element_handle()
+                if sms_code is None:
+                    login_id = await account_field.element_handle()
+                    secret = await password_field.element_handle()
+                else:
+                    secret = await sms_field.element_handle(timeout=3000)
+                if not is_login_url(page.url):
+                    return fail("manual", "官网登录页面已变化，请检查页面")
+                if sms_code is None:
+                    await login_id.fill(account, timeout=4000)
+                await secret.fill(password if sms_code is None else sms_code, timeout=4000)
+                if sms_code is None or await panel.locator(AGREEMENT_CONTROL).count():
+                    await confirm_login_agreement(panel, consent)
+                if not is_login_url(page.url):
+                    return fail("manual", "官网登录页面已变化，请检查页面")
+                await button.click(trial=True, timeout=3000)
+                issue = await visible_login_issue(page)
+                if issue and (issue[0] in ("expired", "restricted", "captcha") or
+                              (sms_code is None and issue[0] in ("sms_required", "sms_invalid"))):
+                    return fail("transient_before_submit" if issue[0] == "expired" else issue[0], issue[1])
+                submitted = True  # A timeout during click may follow dispatch.
+                await button.click(timeout=5000)
+                for _ in range(70):
+                    if verified.is_set():
+                        return True
+                    issue = await visible_login_issue(page)
+                    if issue:
+                        kind, message = issue
+                        if sms_code is None or kind != "sms_required":
+                            return fail("unconfirmed_after_submit" if kind == "expired" else kind, message)
+                    await asyncio.sleep(0.5)
+                return fail("unconfirmed_after_submit", "已提交登录，尚未收到官网会员状态确认")
+    except LoginFormError as exc:
+        return fail(exc.kind, str(exc))
+    except Exception as exc:
+        if submitted:
+            return fail("unconfirmed_after_submit", "已尝试提交登录，尚未收到官网会员状态确认")
+        if (isinstance(exc, TimeoutError) or "Timeout" in type(exc).__name__ or
+                any(code in str(exc) for code in TRANSIENT_NETWORK_ERRORS)):
+            return fail("transient_before_submit", "登录页面加载或操作超时，本次未提交登录")
+        return fail("manual", "登录表单操作失败，本次未提交，请检查官网页面")
+
+
 async def login_once(manual=False):
-    global maintenance, last_error, login_state, query_state
+    global maintenance, operator_maintenance, last_error, login_state, query_state
     if lock.locked():
         raise HTTPException(409, "请等待当前操作结束")
     if (await sms_status()).get("waiting"):
-        return {"success": False, "message": "官网正在等待新设备短信验证，请直接在系统填写验证码，不要重新发起登录"}
+        return failed_login("sms_required", "官网正在等待新设备短信验证，请直接在系统填写验证码，不要重新发起登录")
     async with lock:
         try:
             value = load_credentials()
             if (not manual and not value.get("enabled")) or not value.get("consent") or not value.get("password"):
-                return {"success": False, "message": "请先保存会员账号密码并确认登录授权；自动重登还需打开自动登录开关"}
-            if value.get("needsAttention") and not manual:
-                return {"success": False, "message": "上次自动登录未成功，请在连接设置检查后手动测试"}
-            if time.time() - value.get("lastAttempt", 0) < (60 if manual else 900):
-                return {"success": False, "message": "登录尝试间隔不足，请稍后再试或进入远程浏览器处理"}
+                return failed_login("configuration", "请先保存会员账号密码并确认登录授权；自动重登还需打开自动登录开关")
+            if not manual and maintenance and operator_maintenance:
+                return failed_login("maintenance", "浏览器处于人工维护模式，请完成后交还采集")
+            legacy_uncertain = value.get("needsAttention") and not value.get("loginFailureKind")
+            if value.get("needsAttention") and not manual and not legacy_uncertain:
+                return failed_login(value.get("loginFailureKind", "manual"),
+                                    value.get("loginFailureMessage", "上次自动登录未成功，请在连接设置检查后手动测试"))
+            delay = (max(0, math.ceil(value.get("lastAttempt", 0) + MANUAL_LOGIN_INTERVAL - time.time()))
+                     if manual else auto_login_delay(value))
+            if delay and not (legacy_uncertain and not manual):
+                return failed_login("cooldown", f"登录尝试间隔不足，{delay} 秒后可重试", None if manual else delay)
             if context is None or not context.pages:
-                return {"success": False, "message": "浏览器尚未就绪"}
-            value.update(lastAttempt=time.time(), needsAttention=True)
+                return failed_login("unavailable", "浏览器尚未就绪")
+            verify_only = not manual and (legacy_uncertain or value.get("loginFailureKind") == "unconfirmed_after_submit")
+            refresh_form = not manual and value.get("loginFailureKind") == "transient_before_submit"
+            value.update(lastAttempt=time.time(), needsAttention=True, loginFailureKind="interrupted",
+                         loginFailureMessage="上次登录操作未正常结束，请检查后手动登录")
             store_credentials(value)  # Crash/restart must not cause a password retry loop.
             maintenance = True
-            login_state = {"status": "logging_in", "message": "正在提交账号密码并验证官网登录"}
+            login_state = {"status": "logging_in", "message": "正在复核会员状态" if verify_only else "正在验证官网登录"}
             query_state = {"success": False}
-            ok = await perform_login(context.pages[0], value["account"], value["password"])
+            page = context.pages[0]
+            if verify_only:
+                ok = await verify_existing_login(page)
+            else:
+                ok = await perform_login(page, value["account"], value["password"],
+                                         consent=value["consent"], refresh_form=refresh_form)
             if ok:
-                value["needsAttention"] = False
-                store_credentials(value)
-                maintenance, last_error = False, ""
-                login_state = {"status": "verified", "message": "最近一次官网登录验证成功", "verifiedAt": int(time.time())}
+                clear_login_failure(value)
+                message = "最近一次官网登录验证成功"
+                try:
+                    store_credentials(value)
+                except Exception:
+                    message = "官网登录验证成功，本机未能保存此次登录状态"
+                maintenance, operator_maintenance, last_error = False, False, ""
+                login_state = {"status": "verified", "message": message, "verifiedAt": int(time.time())}
                 return {"success": True, "message": login_state["message"]}
-            last_error = ("等待新设备短信验证，请到厦航连接设置填写手机收到的验证码"
-                          if await has_sms_challenge(context.pages[0]) else
-                          await login_failure_reason(context.pages[0]))
-            login_state = {"status": "sms_required" if await has_sms_challenge(context.pages[0]) else "failed", "message": last_error}
+            kind, last_error = await classify_login_failure(page)
+            if verify_only and kind in RETRYABLE_LOGIN_FAILURES:
+                kind, last_error = "manual", "仍未收到官网会员状态确认，请在浏览器检查后手动登录"
+            retryable = kind in RETRYABLE_LOGIN_FAILURES
+            value.update(needsAttention=not retryable, loginFailureKind=kind, loginFailureMessage=last_error)
+            store_credentials(value)
+            login_state = {"status": "sms_required" if kind == "sms_required" else "failed",
+                           "reasonKind": kind, "message": last_error}
+            return failed_login(kind, last_error, auto_login_delay(value) if retryable else None)
         except Exception:
             maintenance = True
             last_error = "自动登录配置或浏览器不可用，请检查配置及远程页面"
             login_state = {"status": "failed", "message": last_error}
-        return {"success": False, "message": last_error}
+        return failed_login("unavailable", last_error)
 
 
 def authorized(authorization: str = Header(default="")):
@@ -297,8 +560,13 @@ def authorized(authorization: str = Header(default="")):
 
 @asynccontextmanager
 async def lifespan(app):
-    global context
+    global context, lock, maintenance, operator_maintenance, last_error, login_state, query_state, pending_sms
     from playwright.async_api import async_playwright
+    # A desktop reconnect may create a new loop and browser in the same process.
+    lock = asyncio.Lock()
+    maintenance, operator_maintenance, last_error, pending_sms = True, True, "", None
+    login_state = {"status": "unknown", "message": "尚未验证登录"}
+    query_state = {"success": False}
     async with async_playwright() as pw:
         context = await pw.chromium.launch_persistent_context(
             os.environ.get("BROWSER_PROFILE", "/data/profile"), headless=os.environ.get("BROWSER_HEADLESS", "0") == "1",
@@ -307,20 +575,22 @@ async def lifespan(app):
             args=["--window-position=20,20", "--window-size=1360,900"],
             timezone_id="Asia/Shanghai", accept_downloads=False,
         )
-        # Only the active, rate-limited query may send shopping requests.
-        # Login/account endpoints remain available in the remote desktop.
-        await context.route("**/offer/api/v3/offer/shopping*", lambda route: route.abort())
-        page = context.pages[0] if context.pages else await context.new_page()
-        if os.environ.get("BROWSER_HEADLESS", "0") != "1":
-            await restore_windows()
         try:
-            await page.goto(HOME, wait_until="domcontentloaded", timeout=45000)
-        except Exception:
-            pass  # Remote desktop remains usable for network/login repair.
-        try:
+            # Only the active, rate-limited query may send shopping requests.
+            await context.route("**/offer/api/v3/offer/shopping*", lambda route: route.abort())
+            page = context.pages[0] if context.pages else await context.new_page()
+            if os.environ.get("BROWSER_HEADLESS", "0") != "1":
+                await restore_windows()
+            try:
+                await page.goto(HOME, wait_until="domcontentloaded", timeout=45000)
+            except Exception:
+                pass  # Remote desktop remains usable for network/login repair.
             yield
         finally:
-            await context.close()
+            try:
+                await context.close()
+            finally:
+                context, pending_sms = None, None
 
 
 app = FastAPI(lifespan=lifespan, dependencies=[Depends(authorized)])
@@ -334,7 +604,7 @@ class SmsRequest(BaseModel):
 
 @app.post("/login/sms")
 async def submit_sms(body: SmsRequest):
-    global maintenance, last_error, pending_sms, login_state
+    global maintenance, operator_maintenance, last_error, pending_sms, login_state
     code = body.code.get_secret_value().strip()
     if not re.fullmatch(r"[0-9]{4,8}", code):
         raise HTTPException(400, "请输入 4–8 位数字短信验证码")
@@ -358,16 +628,20 @@ async def submit_sms(body: SmsRequest):
         challenge["attempts"] += 1
         challenge["nextAttempt"] = time.time() + 10
         maintenance = True
-        if await perform_login(page, "", "", sms_code=code):
+        try:
+            consent = load_credentials().get("consent") is True
+        except Exception:
+            consent = False
+        if await perform_login(page, "", "", sms_code=code, consent=consent):
             pending_sms = None
             try:
                 value = load_credentials()
                 if value:
-                    value["needsAttention"] = False
+                    clear_login_failure(value)
                     store_credentials(value)
             except Exception:
                 pass  # Actual login success must not be discarded for a config IO error.
-            maintenance, last_error = False, ""
+            maintenance, operator_maintenance, last_error = False, False, ""
             login_state = {"status": "verified", "message": "最近一次登录验证成功；尚未启动采集", "verifiedAt": int(time.time())}
             return {"success": True, "message": "短信验证及官网登录验证成功，可回任务页继续执行；定时任务需手动启用"}
         last_error = await login_failure_reason(page)
@@ -428,13 +702,13 @@ class Mode(BaseModel):
 
 @app.post("/mode")
 async def mode(body: Mode):
-    global maintenance, last_error
+    global maintenance, operator_maintenance, last_error
     if lock.locked():
         raise HTTPException(409, "采集中，请先停止任务并等待当前请求结束")
     if not body.maintenance and (await sms_status()).get("waiting"):
         raise HTTPException(409, "请先完成新设备短信验证，再交还采集")
     async with lock:
-        maintenance = body.maintenance
+        maintenance = operator_maintenance = body.maintenance
         last_error = ""
     return await status()
 
@@ -512,10 +786,13 @@ async def query(body: Query):
             # Ignore our deliberate aborts, including the page's automatic retry.
             if request is sent_request and not future.done():
                 failure = request.failure or "unknown"
-                code = re.search(r"net::ERR_[A-Z_]+", failure)
+                code = re.search(r"net::ERR_[A-Z0-9_]+", failure)
                 reason = code.group(0) if code else "网络请求失败"
-                future.set_result({"error": "browser", "message":
-                                   f"官网查询请求已发出但失败（{reason}），请检查服务器到官网的网络"})
+                message = f"官网查询请求已发出但失败（{reason}）"
+                if reason in TRANSIENT_NETWORK_ERRORS:
+                    future.set_result({"error": "transient_network", "message": message})
+                else:
+                    future.set_result({"error": "browser", "message": message + "，请检查采集端到官网的网络"})
 
         async def read(response):
             if response.request is not sent_request or not matches_request(response.request, body) or future.done():
@@ -553,7 +830,7 @@ async def query(body: Query):
                 result = await future
             if result.get("error"):
                 query_state = {"success": False}
-                maintenance = True
+                maintenance = result["error"] != "transient_network"
                 last_error = result["message"]
                 return result
             if result["status"] != 200 or result["data"].get("success") is not True:

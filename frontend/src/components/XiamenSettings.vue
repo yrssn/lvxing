@@ -56,14 +56,16 @@ onUnmounted(() => clearInterval(timer))
         <el-button v-if="isAdmin() && connection.mode !== endpoint" type="primary" :loading="busy" :disabled="!loaded || state.busy || state.loginBusy || (endpoint === 'local' && !connection.online)" @click="activate(endpoint)">启用{{ endpoint === 'local' ? '本地' : '服务器' }}采集</el-button>
       </div>
       <template v-if="endpoint === 'local' && isAdmin()">
-        <p class="brief">本机浏览器查询，结果自动上传服务器。采集期间请保持本机程序运行。</p>
-        <el-button :loading="busy" :disabled="state.busy || state.loginBusy" @click="pair">{{ connection.paired ? '重新生成连接密钥' : '生成连接密钥' }}</el-button>
+        <p v-if="connection.paired && !connection.online && !pairKey" class="brief">本机离线。用原电脑连接同一服务器，已保存的密钥可留空。换电脑、密钥丢失或失效时可重新生成。</p>
+        <p v-else-if="!pairKey" class="brief">本机浏览器查询，结果自动上传服务器。采集期间请保持本机程序运行。</p>
+        <el-button :loading="busy" :disabled="!loaded" @click="pair">{{ connection.paired ? '重新生成连接密钥' : '生成连接密钥' }}</el-button>
         <el-input v-if="pairKey" v-model="pairKey" type="password" show-password readonly class="pair-key" />
+        <p v-if="pairKey" class="brief">密钥仅本次显示。将它填入本机采集程序的“连接密钥”，然后连接。</p>
         <details class="help">
           <summary>首次连接说明</summary>
-          <p>在本机项目目录运行以下命令，填写服务器网址和上方连接密钥，然后点击“启用本地采集”。</p>
-          <code>powershell -ExecutionPolicy Bypass -File .\start-local-browser.ps1</code>
-          <p>需要 Python 3.11 或更新版本。使用 HTTPS 网址；HTTP 服务可通过 SSH 转发后填写 localhost 地址。密钥仅本次显示，请勿分享。</p>
+          <p>打开「厦航采集助手」，填系统 HTTPS 网址或点「连接服务器（SSH）」。在「本机采集」填入密钥并连接，看到「本机已连接」后启用本地采集。</p>
+          <p>使用脚本时，在项目目录运行以下命令（需要 Python 3.11 或更新版本）。</p>
+          <code>powershell -NoProfile -ExecutionPolicy Bypass -File .\start-local-browser.ps1</code>
         </details>
       </template>
       <XiamenConnection v-if="connection.mode === endpoint && tab === endpoint && (loaded || !isAdmin())" :key="endpoint" :endpoint="endpoint" :state="state" @saved="emit('saved')" />

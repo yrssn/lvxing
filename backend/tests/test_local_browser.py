@@ -51,6 +51,69 @@ class LocalBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.client.post('/api/xiamenair/local/pair')
         self.assertEqual((await self.client.get('/api/xiamenair/local/poll', headers=self.headers)).status_code, 401)
 
+    async def test_pair_allowed_while_other_work_is_busy(self):
+        job = asyncio.get_running_loop().create_future()
+        with patch('xiamen_scheduler._jobs', {1: job}), patch('xiamenair.manual_login_active', True), \
+                patch('xiamenair.gate.lock', asyncio.Lock()) as lock:
+            async with lock:
+                for mode in ('server', 'miniapp', 'local'):
+                    with self.subTest(mode=mode):
+                        self.cfg['mode'] = mode
+                        response = await self.client.post('/api/xiamenair/local/pair')
+                        self.assertEqual(response.status_code, 200)
+                        self.assertEqual(self.cfg['mode'], mode)
+
+    async def test_old_poll_cannot_reconnect_during_rotation(self):
+        await self.connect()
+        reading, resume = asyncio.Event(), asyncio.Event()
+
+        async def delayed_read(fn):
+            previous = fn()
+            reading.set()
+            await resume.wait()
+            return previous
+
+        with patch.object(asyncio, 'to_thread', side_effect=delayed_read):
+            poll = asyncio.create_task(self.client.get('/api/xiamenair/local/poll', headers=self.headers))
+            await asyncio.wait_for(reading.wait(), 1)
+            try:
+                response = await self.client.post('/api/xiamenair/local/pair')
+            finally:
+                resume.set()
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual((await poll).status_code, 401)
+        self.assertFalse(relay.online())
+
+    async def test_pair_protects_active_local_operation(self):
+        await self.connect()
+        job = asyncio.create_task(relay.call('/query', {}))
+        await asyncio.sleep(0)
+        command = (await self.client.get('/api/xiamenair/local/poll', headers=self.headers)).json()['commands'][0]
+        response = await self.client.post('/api/xiamenair/local/pair')
+        self.assertEqual(response.status_code, 409)
+        self.assertIn('本机', response.json()['detail'])
+        result = await self.client.post('/api/xiamenair/local/result/' + command['id'], headers=self.headers,
+                                        json={'status': 200, 'data': {'success': True}})
+        self.assertEqual(result.status_code, 200)
+        self.assertTrue((await job)['success'])
+
+    async def test_pair_releases_status_check_or_offline_commands(self):
+        for path in ('/status', '/login/config'):
+            with self.subTest(path=path):
+                await self.connect()
+                job = asyncio.create_task(relay.call(path))
+                await asyncio.sleep(0)
+                if path != '/status':
+                    relay.last_seen -= 16
+                response = await self.client.post('/api/xiamenair/local/pair')
+                self.assertEqual(response.status_code, 200)
+                with self.assertRaises(HTTPException) as error:
+                    await asyncio.wait_for(job, 1)
+                self.assertEqual(error.exception.status_code, 503)
+                self.assertEqual((await self.client.get('/api/xiamenair/local/poll', headers=self.headers)).status_code, 401)
+                headers = {'Authorization': 'Bearer ' + response.json()['key'], 'X-Worker-ID': 'two'}
+                self.assertEqual((await self.client.get('/api/xiamenair/local/poll', headers=headers)).json(), {'commands': []})
+
     async def test_query_roundtrip_dispatch_once_and_cleanup(self):
         await self.connect()
         job = asyncio.create_task(relay.call('/query', {'dpt':'SHA'}))

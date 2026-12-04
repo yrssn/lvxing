@@ -32,6 +32,13 @@ class CollectionStopped(Exception):
         self.kind = kind
 
 
+class LoginRetry(CollectionStopped):
+    def __init__(self, message, delay, reason):
+        super().__init__(message, "session")
+        self.delay = delay
+        self.reason = reason
+
+
 def read_setting(key):
     from db import SessionLocal
     with SessionLocal() as db:
@@ -112,6 +119,7 @@ class RequestGate:
     """所有厦航入口共用一个锁；计数和冷却写库，重启不清空限制。"""
     def __init__(self, load=None, save=None, clock=None, sleep=None, uniform=None):
         self.lock = asyncio.Lock()
+        self.login_retry_at = None
         self.load = load or (lambda: read_setting(STATE_KEY))
         self.save = save or (lambda state: write_setting(STATE_KEY, state))
         self.clock = clock or time.time
@@ -171,6 +179,11 @@ class RequestGate:
                 kind, message = error
                 self.fail(state, kind, message, response.headers.get("retry-after"))
                 raise CollectionStopped(message, kind)
+        except CollectionStopped as exc:
+            if exc.kind == "transient_network" and state["count"] % 10 == 0:
+                state["nextAllowed"] = max(state["nextAllowed"], self.clock() + self.uniform(180, 300))
+                self.save(state)
+            raise
         except httpx.HTTPError as exc:
             message = f"厦航网络请求失败（{type(exc).__name__}），已停止；15 分钟冷却后再检查"
             self.fail(state, "network", message)
@@ -182,8 +195,11 @@ class RequestGate:
         self.save(state)
         return data
 
-    def fail(self, state, kind, message, retry_after=None):
+    def fail(self, state, kind, message, retry_after=None, *, login_endpoint=None):
         state["errorKind"] = kind
+        state.pop("loginRetryEndpoint", None)
+        if login_endpoint:
+            state["loginRetryEndpoint"] = login_endpoint
         if kind == "session":
             state["blocked"] = True
         else:
@@ -206,6 +222,7 @@ def public_settings():
         "updatedAt": (read_setting(miniapp.KEY) if miniapp.selected() else session).get("updatedAt", ""), "dailyLimit": None,
         "todayCount": state.get("count", 0), "blocked": bool(state.get("blocked")),
         "reason": state.get("reason", ""), "busy": gate.lock.locked(), "loginBusy": manual_login_active,
+        "loginRetryAt": datetime.fromtimestamp(gate.login_retry_at, CN_TZ).isoformat() if gate.login_retry_at else "",
         "cooldownUntil": datetime.fromtimestamp(state["cooldownUntil"], CN_TZ).isoformat() if state.get("cooldownUntil", 0) > time.time() else "",
         "nextAllowed": datetime.fromtimestamp(state["nextAllowed"], CN_TZ).isoformat() if state.get("nextAllowed", 0) > time.time() else "",
     }
@@ -266,23 +283,39 @@ async def collect(origin, destination, flight_date, mf_only=True, task_id=None,
         try:
             data = await gate.send(operation, min_delay, max_delay, stopped, progress)
         except CollectionStopped as exc:
-            # Only explicit authentication failures qualify. Never retry risk,
-            # missing UDS, parser errors or arbitrary network failures as a login.
-            if not (browser_client.enabled() and exc.kind == "session" and "厦航要求重新认证" in str(exc)):
+            if exc.kind != "session" or not browser_client.enabled():
                 raise
+            import local_browser
+            endpoint = "local" if local_browser.selected() else "server"
+            state = gate.state()
+            resuming_login = (task_id is not None and state.get("blocked") and state.get("errorKind") == "session"
+                              and (state.get("loginRetryEndpoint") == endpoint or
+                                   str(exc) == "上次自动登录未成功，请在连接设置检查后手动测试"))
+            if not resuming_login and not str(exc).startswith("厦航要求重新认证"):
+                raise
+            if state.get("cooldownUntil", 0) > gate.clock():
+                raise CollectionStopped("厦航采集仍在冷却，请等待冷却结束", "cooldown") from None
             if stopped and stopped():
                 raise CollectionStopped("已停止；已完成的数据保留", "cancelled")
             if progress:
-                progress("登录已失效，正在尝试账号密码登录；最多一次，验证成功后继续当前查询")
+                progress("正在恢复厦航登录，验证成功后继续当前查询")
             try:
                 login = await browser_client.call("/login", {"manual": False})
             except Exception:
                 login = {"success": False, "message": "自动登录服务不可用，请进入连接设置检查"}
             if not login.get("success"):
                 message = login.get("message", "自动登录未成功，请进入连接设置检查")
+                delay, reason = login.get("retryAfter"), login.get("reasonKind")
+                if (login.get("retryable") is True and type(delay) is int and 0 < delay <= 900
+                        and reason in ("transient_before_submit", "unconfirmed_after_submit", "cooldown")):
+                    gate.fail(gate.state(), "session", message, login_endpoint=endpoint)
+                    if task_id is not None:
+                        raise LoginRetry(message, delay, reason) from None
+                    raise CollectionStopped(message, "session") from None
                 gate.fail(gate.state(), "session", message)
                 raise CollectionStopped(message, "session") from None
             state = gate.state()
+            state.pop("loginRetryEndpoint", None)
             state.update(blocked=False, reason="", errorKind="")
             gate.save(state)
             # The retry still passes the shared interval, count and stop checks.

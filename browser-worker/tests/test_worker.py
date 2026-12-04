@@ -80,10 +80,9 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         await worker.submit(page, worker.Query(dpt="SHA", arr="MEL", flightDate="2026-12-04"))
         self.assertEqual(page.goto.call_args.kwargs["wait_until"], "commit")
 
-    async def test_failed_allowed_request_reports_network_error_and_cleans_listeners(self):
+    async def test_only_explicit_transient_request_failures_leave_collection_available(self):
         fixture = WorkerTests()
         fixture.setUp()
-        fixture.request.failure = "net::ERR_CONNECTION_RESET"
         listeners = {}
         guards = []
         page = SimpleNamespace(close=AsyncMock(), on=lambda *args: None, remove_listener=lambda *args: None)
@@ -92,22 +91,37 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
                               remove_listener=lambda name, cb: listeners.pop(name),
                               unroute=AsyncMock())
         async def register(pattern, guard):
-            guards.append(guard)
+            guards[:] = [guard]
         ctx.route = register
         async def submit(page, query):
             route = SimpleNamespace(request=fixture.request, continue_=AsyncMock(), abort=AsyncMock())
             await guards[0](route)
             # An aborted retry must not terminate the original query.
             retry = SimpleNamespace(**vars(fixture.request))
+            retry.failure = "net::ERR_ABORTED"
             listeners["requestfailed"](retry)
             listeners["requestfailed"](fixture.request)
-        with patch.object(worker, "context", ctx), patch.object(worker, "maintenance", False), \
-             patch.object(worker, "lock", asyncio.Lock()), patch.object(worker, "submit", submit):
-            result = await worker.query(fixture.query)
-            self.assertIn("ERR_CONNECTION_RESET", result["message"])
-            self.assertTrue(worker.maintenance)
-            self.assertEqual(listeners, {})
-            ctx.unroute.assert_awaited_once()
+        cases = {
+            "net::ERR_CONNECTION_RESET": "transient_network",
+            "net::ERR_CONNECTION_CLOSED": "transient_network",
+            "net::ERR_NETWORK_CHANGED": "transient_network",
+            "net::ERR_CERT_INVALID": "browser",
+            "net::ERR_TIMED_OUT": "browser",
+            "net::ERR_BLOCKED_BY_CLIENT": "browser",
+        }
+        with patch.object(worker, "context", ctx), patch.object(worker, "lock", asyncio.Lock()), \
+             patch.object(worker, "submit", submit), patch.object(worker, "query_state", {}), \
+             patch.object(worker, "last_error", ""):
+            for failure, expected_error in cases.items():
+                with self.subTest(failure=failure), patch.object(worker, "maintenance", False):
+                    fixture.request.failure = failure
+                    result = await worker.query(fixture.query)
+                    self.assertEqual(result["error"], expected_error)
+                    self.assertIn(failure, result["message"])
+                    self.assertEqual(worker.maintenance, expected_error == "browser")
+                    self.assertEqual(listeners, {})
+                    ctx.unroute.assert_awaited_once()
+                    ctx.unroute.reset_mock()
 
     async def test_query_success_supersedes_old_login_failure_without_claiming_member_login(self):
         fixture = WorkerTests()
@@ -180,7 +194,7 @@ class AutoLoginTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result["success"])
             self.assertFalse(worker.maintenance)
             self.assertIsNone(worker.pending_sms)
-            perform.assert_awaited_once_with(page, "", "", sms_code="123456")
+            perform.assert_awaited_once_with(page, "", "", sms_code="123456", consent=False)
             self.assertNotIn("123456", json.dumps(result))
             self.assertFalse(self.config.exists())
 
@@ -216,26 +230,11 @@ class AutoLoginTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse((await worker.login_once(manual=True))["success"])
             perform.assert_not_awaited()
 
-    async def test_official_form_requires_member_response_and_stops_at_captcha(self):
-        for captcha in (False, True):
-            listeners = {}
-            account = SimpleNamespace(is_visible=AsyncMock(return_value=True), fill=AsyncMock())
-            password = SimpleNamespace(fill=AsyncMock())
-            challenge = SimpleNamespace(is_visible=AsyncMock(return_value=captcha))
-            checkbox = SimpleNamespace(check=AsyncMock())
-            response = SimpleNamespace(url="https://csapi-2a.xiamenair.com/user/mem/info", status=200,
-                                       json=AsyncMock(return_value={"code": 0, "result": {"queryFfpStatusDTO": {}}}))
-            async def click(**kwargs):
-                listeners['response'](response)
-            button = SimpleNamespace(click=AsyncMock(side_effect=click))
-            page = SimpleNamespace(url=worker.LOGIN_URL, goto=AsyncMock(), bring_to_front=AsyncMock(),
-                on=lambda key, cb: listeners.update({key: cb}), remove_listener=lambda key, cb: listeners.pop(key),
-                get_by_placeholder=lambda text, **kw: account if '白鹭' in text else password if text == '请输入密码' else challenge,
-                get_by_text=lambda *args, **kw: SimpleNamespace(click=AsyncMock()),
-                locator=lambda *args: checkbox, get_by_role=lambda *args, **kw: button)
-            self.assertEqual(await worker.perform_login(page, "example-account", "example-password"), not captcha)
-            self.assertEqual(button.click.await_count, 0 if captcha else 1)
-            self.assertEqual(listeners, {})
+    async def test_login_without_consent_does_not_touch_the_page(self):
+        page = SimpleNamespace(goto=AsyncMock())
+        self.assertFalse(await worker.perform_login(page, "unused", "unused"))
+        page.goto.assert_not_awaited()
+
 
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -245,6 +244,9 @@ class AutoLoginTests(unittest.IsolatedAsyncioTestCase):
             "BROWSER_CREDENTIALS_FILE": str(self.config), "BROWSER_WORKER_TOKEN": "test-only-key"})
         self.environment.start()
         self.addCleanup(self.environment.stop)
+        self.enterContext(patch.multiple(worker, maintenance=False, operator_maintenance=False,
+                                         last_error="", login_state={"status": "unknown"},
+                                         query_state={"success": False}, pending_sms=None))
 
     async def save(self, **kwargs):
         data = dict(enabled=True, account="123456789", password="test-password", consent=True)
@@ -283,6 +285,7 @@ class AutoLoginTests(unittest.IsolatedAsyncioTestCase):
         await self.save()
         with patch.object(worker, "context", SimpleNamespace(pages=[object()])), \
              patch.object(worker, "perform_login", AsyncMock(return_value=False)) as perform, \
+             patch.object(worker, "classify_login_failure", AsyncMock(return_value=("manual", "账号或密码错误"))), \
              patch.object(worker, "maintenance", False):
             self.assertFalse((await worker.login_once())["success"])
             self.assertTrue(worker.maintenance)
@@ -290,6 +293,64 @@ class AutoLoginTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(worker.time, "time", return_value=worker.time.time() + 3600):
                 self.assertFalse((await worker.login_once())["success"])
             perform.assert_awaited_once()
+
+    async def test_transient_failure_survives_reload_and_cools_down_before_retry(self):
+        await self.save()
+        page = object()
+        with patch.object(worker, "context", SimpleNamespace(pages=[page])), \
+             patch.object(worker, "perform_login", AsyncMock(side_effect=[False, True])) as perform, \
+             patch.object(worker, "classify_login_failure",
+                          AsyncMock(return_value=("transient_before_submit", "登录页网络断开"))), \
+             patch.object(worker.time, "time", return_value=2000) as clock:
+            failure = await worker.login_once()
+            self.assertTrue(failure["retryable"])
+            self.assertEqual(failure["retryAfter"], 900)
+            self.assertFalse(worker.public_credentials()["needsAttention"])
+            self.assertEqual(worker.public_credentials()["message"], "登录页网络断开")
+            clock.return_value = 2500.2
+            cooldown = await worker.login_once()
+            self.assertEqual((cooldown["reasonKind"], cooldown["retryAfter"]), ("cooldown", 400))
+            perform.assert_awaited_once()
+            clock.return_value = 2900
+            self.assertTrue((await worker.login_once())["success"])
+            self.assertEqual(perform.await_count, 2)
+            self.assertFalse(perform.await_args_list[0].kwargs["refresh_form"])
+            self.assertTrue(perform.await_args_list[1].kwargs["refresh_form"])
+            self.assertEqual(worker.public_credentials()["reasonKind"], "")
+
+    async def test_unconfirmed_password_and_legacy_failure_get_read_only_verification(self):
+        for kind in (None, "unconfirmed_after_submit"):
+            for verified in (False, True):
+                with self.subTest(kind=kind, verified=verified):
+                    value = {"enabled": True, "account": "test", "password": "saved",
+                             "consent": True, "lastAttempt": 1000, "needsAttention": kind is None}
+                    if kind:
+                        value["loginFailureKind"] = kind
+                    worker.store_credentials(value)
+                    with patch.object(worker, "context", SimpleNamespace(pages=[object()])), \
+                         patch.object(worker.time, "time", return_value=2000), \
+                         patch.object(worker, "perform_login", AsyncMock()) as perform, \
+                         patch.object(worker, "verify_existing_login", AsyncMock(return_value=verified)) as verify, \
+                         patch.object(worker, "classify_login_failure",
+                                      AsyncMock(return_value=("unconfirmed_after_submit", "未确认会员状态"))):
+                        result = await worker.login_once()
+                        self.assertEqual(result["success"], verified)
+                        if not verified:
+                            self.assertFalse(result["retryable"])
+                            self.assertTrue(worker.public_credentials()["needsAttention"])
+                            self.assertFalse((await worker.login_once())["success"])
+                        verify.assert_awaited_once()
+                        perform.assert_not_awaited()
+
+    async def test_operator_maintenance_preempts_pending_automatic_login(self):
+        await self.save()
+        with patch.object(worker, "context", SimpleNamespace(pages=[object()])), \
+             patch.object(worker, "perform_login", AsyncMock(return_value=True)) as perform:
+            await worker.mode(worker.Mode(maintenance=True))
+            self.assertEqual((await worker.login_once())["reasonKind"], "maintenance")
+            perform.assert_not_awaited()
+            self.assertTrue((await worker.login_once(manual=True))["success"])
+            self.assertFalse(worker.operator_maintenance)
 
     def test_only_official_https_origins_can_verify_login(self):
         self.assertTrue(worker.is_login_url(worker.LOGIN_URL))

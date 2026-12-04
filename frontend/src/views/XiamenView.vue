@@ -83,7 +83,8 @@ onUnmounted(() => clearInterval(timer))
     <el-card shadow="never" class="intro">
       <div class="heading"><div><h2>厦航限时优惠</h2><p>整程优惠 · 直飞与联程 · 独立采集</p></div><div class="quota"><strong>{{ state.todayCount || 0 }}</strong><span>今日请求 · 北京时间</span></div></div>
       <div class="status-line">
-        <el-tag :type="state.configured && !state.blocked ? 'success' : 'warning'">{{ state.blocked ? '会话待更新' : state.configured ? (state.collector === 'miniapp' ? '小程序模式（试验）' : state.collector === 'browser' ? '浏览器模式' : '会话已配置') : '会话未配置' }}</el-tag>
+        <el-tag v-if="state.loginRetryAt" type="warning">等待自动恢复登录，预计 {{ state.loginRetryAt.slice(11,19) }} 继续</el-tag>
+        <el-tag v-else :type="state.configured && !state.blocked ? 'success' : 'warning'">{{ state.blocked ? '会话待更新' : state.configured ? (state.collector === 'miniapp' ? '小程序模式（试验）' : state.collector === 'browser' ? '浏览器模式' : '会话已配置') : '会话未配置' }}</el-tag>
         <el-tag v-if="state.cooldownUntil" type="danger">冷却至 {{ state.cooldownUntil.slice(0,19).replace('T',' ') }}</el-tag>
         <el-tag v-else-if="state.busy || state.loginBusy" type="warning">{{ state.loginBusy ? '正在处理账号登录' : '正在等待 / 采集' }}</el-tag>
         <span>串行查询 · 默认间隔 30–60 秒 · 每 10 次休息 3–5 分钟</span>

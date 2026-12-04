@@ -158,7 +158,15 @@ onUnmounted(() => clearInterval(timer))
     </div>
     <p class="hint">每 5 秒自动刷新。停止后保留已完成数据；请等待当前请求或登录操作结束。</p>
     <el-table :data="logs" row-key="id" border>
-      <el-table-column type="expand"><template #default="{ row }"><el-table :data="row.detail" size="small"><el-table-column label="航线"><template #default="{ row: d }">{{ d.dpt }}→{{ d.arr }}</template></el-table-column><el-table-column prop="flightDate" label="日期" /><el-table-column prop="rowCount" label="优惠数" /><el-table-column label="来源"><template #default="{ row: d }">{{ d.cached ? '10 分钟缓存' : '查询' }}</template></el-table-column><el-table-column prop="error" label="停止原因" min-width="220" /></el-table></template></el-table-column>
+      <el-table-column type="expand"><template #default="{ row }">
+        <el-table :data="row.detail" size="small">
+          <el-table-column label="航线"><template #default="{ row: d }">{{ d.dpt }}→{{ d.arr }}</template></el-table-column>
+          <el-table-column prop="flightDate" label="日期" />
+          <el-table-column prop="rowCount" label="优惠数" />
+          <el-table-column label="来源"><template #default="{ row: d }">{{ d.skipped ? '已跳过' : d.cached ? '10 分钟缓存' : '查询' }}</template></el-table-column>
+          <el-table-column label="说明" min-width="220"><template #default="{ row: d }">{{ d.error || (d.retryCount ? '自动重试 ' + d.retryCount + ' 次后成功' : '') }}</template></el-table-column>
+        </el-table>
+      </template></el-table-column>
       <el-table-column label="开始时间" width="165"><template #default="{ row }">{{ row.startedAt.replace('T',' ') }}</template></el-table-column>
       <el-table-column label="触发" width="100"><template #default="{ row }">{{ ({restart:'重新执行',manual:'手动',schedule:'定时',resume_log:'指定续跑',rerun_log:'指定重跑'})[row.trigger] || row.trigger }}</template></el-table-column>
       <el-table-column label="状态" width="95"><template #default="{ row }">{{ names[row.status] || row.status }}</template></el-table-column>

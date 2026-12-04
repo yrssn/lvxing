@@ -13,6 +13,7 @@ _jobs = {}
 _controls = set()
 _execution_lock = asyncio.Lock()
 ACTIVE = ("queued", "running", "stopping")
+NETWORK_RETRIES = 2
 
 
 def next_time(task, now=None):
@@ -126,6 +127,56 @@ async def control_task(task_id):
         _controls.discard(task_id)
 
 
+async def collect_task_item(item, flight_date, mf_only, task_id, lo, hi, progress):
+    def stopped():
+        return stop_requested(task_id)
+
+    attempt = 0
+    login_retry_used = False
+    login_cooldown_waited = False
+    while True:
+        if stopped():
+            raise xiamenair.CollectionStopped("已停止，已完成的数据保留", "cancelled")
+        retry_label = ""
+        if attempt:
+            item["retryCount"] = attempt
+            retry_label = f"连接中断，自动重试 {attempt}/{NETWORK_RETRIES}，"
+        try:
+            result = await xiamenair.collect(
+                item["dpt"], item["arr"], flight_date, mf_only, task_id, lo, hi,
+                stopped=stopped, progress=lambda msg: progress(retry_label + msg))
+        except xiamenair.LoginRetry as exc:
+            if exc.reason == "cooldown":
+                if login_cooldown_waited:
+                    raise xiamenair.CollectionStopped(f"登录仍在冷却，请检查采集端时间。{exc}", "session") from None
+                login_cooldown_waited = True
+                action = "等待登录间隔"
+            else:
+                if login_retry_used:
+                    raise xiamenair.CollectionStopped(f"自动恢复登录后仍未成功。{exc}", "session") from None
+                login_retry_used = True
+                action = "将复核官网会员状态" if exc.reason == "unconfirmed_after_submit" else "将重新打开登录页再试一次"
+            until = xiamenair.gate.clock() + exc.delay
+            when = datetime.fromtimestamp(until, xiamenair.CN_TZ).strftime("%H:%M:%S")
+            progress(f"{exc}。{action}，预计 {when} 继续")
+            # The browser and request gate are free while this task waits.
+            xiamenair.gate.login_retry_at = until
+            try:
+                await xiamenair.gate.wait(until, stopped)
+            finally:
+                xiamenair.gate.login_retry_at = None
+        except xiamenair.CollectionStopped as exc:
+            if exc.kind != "transient_network":
+                raise
+            if attempt == NETWORK_RETRIES:
+                item.update(skipped=True, error=f"已重试 {attempt} 次，跳过本条。{exc}")
+                return item["error"]
+            attempt += 1
+        else:
+            item.update(queryId=result["queryId"], rowCount=result["rowCount"], cached=result["cached"])
+            return result["message"]
+
+
 async def run_task(task_id, trigger, execution=None):
     from db import SessionLocal
     log_id = None
@@ -215,24 +266,26 @@ async def run_task(task_id, trigger, execution=None):
                             db.commit()
                         continue
                     try:
-                        result = await xiamenair.collect(
-                            route["dpt"], route["arr"], flight_date, mf_only, task_id, lo, hi,
-                            stopped=lambda: stop_requested(task_id), progress=lambda msg: progress(prefix + msg))
+                        item_message = await collect_task_item(
+                            item, flight_date, mf_only, task_id, lo, hi, lambda msg: progress(prefix + msg))
                     except xiamenair.CollectionStopped as e:
                         item["error"] = str(e)
                         detail.append(item)
                         raise
                     completed += 1
-                    offer_count += result["rowCount"]
-                    item.update(queryId=result["queryId"], rowCount=result["rowCount"], cached=result["cached"])
+                    offer_count += item.get("rowCount", 0)
                     detail.append(item)
                     with SessionLocal() as db:
                         log = db.get(XiamenTaskLog, log_id)
                         log.completed, log.offer_count, log.detail = completed, offer_count, list(detail)
-                        log.message = prefix + result["message"]
+                        log.message = prefix + item_message
                         db.commit()
             if not message:
-                message = f"完成 {completed}/{total} 次查询，获得 {offer_count} 条优惠（含复用缓存）"
+                skipped = sum(1 for item in detail if item.get("skipped"))
+                if skipped:
+                    message = f"已处理 {completed}/{total} 条，成功 {completed - skipped} 条，网络中断跳过 {skipped} 条，获得 {offer_count} 条优惠（含复用缓存）"
+                else:
+                    message = f"完成 {completed}/{total} 次查询，获得 {offer_count} 条优惠（含复用缓存）"
     except xiamenair.CollectionStopped as e:
         status = "cancelled" if e.kind == "cancelled" else "blocked"
         message = str(e)
