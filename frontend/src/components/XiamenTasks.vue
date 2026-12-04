@@ -118,7 +118,7 @@ async function executeLog(row, kind) {
     const taskId = logTask.value.id
     const { data } = await apiXiamenLogPreview(taskId, row.id, kind)
     if (!data.remaining) return ElMessage.info('此记录没有待完成查询，可以选择重新执行此记录')
-    const scope = `${data.routes.map(r => r.dpt + '→' + r.arr).join('、')}；${data.dates[0]} 至 ${data.dates[data.dates.length - 1]}`
+    const scope = `${data.routes.map(r => r.dpt + '→' + r.arr).join('、')}，${data.dates[0]} 至 ${data.dates[data.dates.length - 1]}。请求间隔 ${data.minDelaySec}–${data.maxDelaySec} 秒，${restSummary(data)}`
     const note = data.legacy ? '旧记录未保存完整参数：按当前任务配置及原执行日期恢复，不能保证未记录部分与当时完全相同。' : '使用该记录保存的参数，不改变当前任务配置。'
     await ElMessageBox.confirm(`选中：${row.startedAt.replace('T', ' ')}（#${row.id}）。${scope}。${note} 本次待查询 ${data.remaining} 项，保留已完成 ${data.total - data.remaining} 项。将生成新记录，原记录保留；有效缓存仍可复用。`, kind === 'resume' ? '从此记录继续' : '重新执行此记录', { type: 'warning', confirmButtonText: '确认执行' })
     const result = await apiXiamenLogExecute(taskId, row.id, { action: kind, allowLegacy: data.legacy })
