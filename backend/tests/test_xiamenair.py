@@ -178,6 +178,14 @@ class GateTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DatabaseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_desktop_rejects_sms_after_switching_browsers(self):
+        with patch('local_browser.config', return_value={'mode': 'server'}), \
+             patch('browser_client.call', AsyncMock()) as worker:
+            response = self.client.post('/api/xiamenair/browser/login/sms',
+                headers={'X-Xiamen-Endpoint': 'local'}, json={'challengeId': 'sample', 'code': '123456'})
+        self.assertEqual(response.status_code, 409)
+        worker.assert_not_awaited()
+
     async def test_sms_requires_admin_and_success_preserves_risk_cooldown(self):
         state = service.gate.state()
         state.update(errorKind='risk', cooldownUntil=service.time.time() + 3600, count=9)

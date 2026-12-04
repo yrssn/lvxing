@@ -5,7 +5,7 @@ import io
 import asyncio
 from datetime import date, datetime, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field, SecretStr
 from sqlalchemy import func
 
@@ -413,7 +413,17 @@ def task_logs(task_id: int, page: int = Query(1, ge=1), user: User = Depends(aut
             "detail": r.detail or []} for r in rows]}
 
 
-@router.get("/browser")
+async def check_browser_endpoint(x_xiamen_endpoint: str | None = Header(default=None),
+                                 user: User = Depends(auth.require_admin)):
+    """Desktop operations bind to the displayed browser when another admin switches."""
+    if x_xiamen_endpoint is not None:
+        import local_browser
+        if (x_xiamen_endpoint not in ("server", "local")
+                or local_browser.config().get("mode", "server") != x_xiamen_endpoint):
+            raise HTTPException(409, "当前采集端已切换，请刷新后再操作")
+
+
+@router.get("/browser", dependencies=[Depends(check_browser_endpoint)])
 async def browser_status(user: User = Depends(auth.require_admin)):
     import browser_client
     if not browser_client.enabled():
@@ -438,7 +448,7 @@ class AutoLoginConfig(BaseModel):
     clear: bool = False
 
 
-@router.post("/browser/login/config")
+@router.post("/browser/login/config", dependencies=[Depends(check_browser_endpoint)])
 async def auto_login_config(body: AutoLoginConfig, user: User = Depends(auth.require_admin)):
     import browser_client
     if not browser_client.enabled():
@@ -455,7 +465,7 @@ async def auto_login_config(body: AutoLoginConfig, user: User = Depends(auth.req
         return {"success": True, "data": data}
 
 
-@router.post("/browser/login")
+@router.post("/browser/login", dependencies=[Depends(check_browser_endpoint)])
 async def auto_login_test(body: AutoLoginConfig | None = None, user: User = Depends(auth.require_admin)):
     if service.manual_login_active:
         raise HTTPException(409, "正在处理登录，请等待当前登录操作结束")
@@ -503,7 +513,7 @@ class SmsLoginIn(BaseModel):
     code: SecretStr
 
 
-@router.post("/browser/login/sms")
+@router.post("/browser/login/sms", dependencies=[Depends(check_browser_endpoint)])
 async def sms_login(body: SmsLoginIn, user: User = Depends(auth.require_admin)):
     import browser_client
     code = body.code.get_secret_value().strip()
@@ -526,7 +536,7 @@ async def sms_login(body: SmsLoginIn, user: User = Depends(auth.require_admin)):
         return result
 
 
-@router.post("/browser/window/reset")
+@router.post("/browser/window/reset", dependencies=[Depends(check_browser_endpoint)])
 async def reset_browser_window(user: User = Depends(auth.require_admin)):
     import browser_client
     if not browser_client.enabled():
@@ -569,7 +579,7 @@ async def recover(user: User = Depends(auth.require_admin)):
         return {"success": True, "message": "已清除错误并恢复查询；请执行一次验证。定时任务需自行启用，已有数据及今日计数保留。"}
 
 
-@router.post("/browser/mode")
+@router.post("/browser/mode", dependencies=[Depends(check_browser_endpoint)])
 async def browser_mode(body: BrowserModeIn, user: User = Depends(auth.require_admin)):
     import browser_client
     if not browser_client.enabled():
