@@ -4,7 +4,10 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { apiXiamenTasks, apiXiamenTaskCreate, apiXiamenTaskUpdate, apiXiamenTaskRun, apiXiamenTaskStop, apiXiamenTaskToggle, apiXiamenTaskDelete, apiXiamenTaskLogs, apiXiamenTaskRestart, apiXiamenTaskLogDelete } from '../api'
 import RouteSelect from './RouteSelect.vue'
 import { apiXiamenLogPreview, apiXiamenLogExecute } from '../api'
-const props = defineProps({ routes: { type: Array, default: () => [] } })
+const props = defineProps({
+  routes: { type: Array, default: () => [] },
+  todayCount: { type: Number, default: 0 },
+})
 const emit = defineEmits(['refresh'])
 const tasks = ref([]), loading = ref(false), saving = ref(false), dialog = ref(false)
 const logs = ref([]), logTask = ref(null), drawer = ref(false)
@@ -12,12 +15,39 @@ const logPage = ref(1), logTotal = ref(0)
 const operating = ref(false)
 const names = { idle: '空闲', queued: '排队中', running: '采集中', stopping: '正在停止', success: '完成', blocked: '已暂停', cancelled: '已停止', interrupted: '已中断', failed: '失败' }
 const active = (t) => ['queued', 'running', 'stopping'].includes(t.status)
-const fresh = () => ({ id: null, name: '', routeIds: [], windowMode: 'rolling', daysAhead: 1, daysCount: 7, fixedDateRange: [], intervalDays: 1, timeOfDay: '09:00', minDelaySec: 30, maxDelaySec: 60, mfOnly: true, enabled: false })
+const restDefaults = { restEvery: 10, restMinSeconds: 180, restMaxSeconds: 300 }
+const maxRestValue = 2147483647
+const fresh = () => ({ id: null, name: '', routeIds: [], windowMode: 'rolling', daysAhead: 1, daysCount: 7, fixedDateRange: [], intervalDays: 1, timeOfDay: '09:00', minDelaySec: 30, maxDelaySec: 60, ...restDefaults, mfOnly: true, enabled: false })
 const form = reactive(fresh())
 const days = computed(() => form.windowMode === 'rolling' ? form.daysCount : form.fixedDateRange?.length === 2 ? Math.round((new Date(form.fixedDateRange[1]) - new Date(form.fixedDateRange[0])) / 86400000) + 1 : 0)
+function restSummary(task) {
+  const { restEvery, restMinSeconds, restMaxSeconds } = { ...restDefaults, ...task }
+  if (restEvery === 0) return '额外休息已关闭'
+  const minutes = restMinSeconds % 60 === 0 && restMaxSeconds % 60 === 0
+  const divisor = minutes ? 60 : 1
+  const duration = restMinSeconds === restMaxSeconds ? restMinSeconds / divisor : `${restMinSeconds / divisor}–${restMaxSeconds / divisor}`
+  return `每 ${restEvery} 次休息 ${duration} ${minutes ? '分钟' : '秒'}`
+}
+const timingError = computed(() => {
+  if (![form.minDelaySec, form.maxDelaySec].every(Number.isInteger)) return '请填写请求间隔'
+  if (form.minDelaySec > form.maxDelaySec) return '最小间隔不能大于最大间隔'
+  if (!Number.isInteger(form.restEvery)) return '请填写休息频率，填 0 可关闭'
+  if (form.restEvery === 0) return ''
+  if (![form.restMinSeconds, form.restMaxSeconds].every(Number.isInteger)) return '请填写休息时长'
+  if (form.restMinSeconds > form.restMaxSeconds) return '最短休息时长不能大于最长休息时长'
+  return ''
+})
 const estimate = computed(() => {
   const n = form.routeIds.length * days.value
-  return { count: n, minutes: Math.ceil((n * ((form.minDelaySec + form.maxDelaySec) / 2 + 5) + Math.floor(Math.max(0, n - 1) / 10) * 240) / 60) }
+  if (timingError.value) return { count: n, minutes: null }
+  const interval = (form.minDelaySec + form.maxDelaySec) / 2
+  const rest = form.restEvery > 0 ? (form.restMinSeconds + form.restMaxSeconds) / 2 : 0
+  const completed = props.todayCount
+  const breaks = form.restEvery > 0
+    ? Math.floor((completed + Math.max(0, n - 1)) / form.restEvery) - Math.floor(completed / form.restEvery)
+    : 0
+  const seconds = n * (interval + 5) + breaks * Math.max(0, rest - interval)
+  return { count: n, minutes: Math.ceil(seconds / 60) }
 })
 async function load(quiet = false) {
   if (!quiet) loading.value = true
@@ -35,8 +65,12 @@ function edit(task) {
 async function save() {
   if (!form.name.trim() || !form.routeIds.length) return ElMessage.warning('请填写名称并选择航线')
   if (estimate.value.count < 1 || days.value > 30) return ElMessage.warning('请选择航线及 1–30 天的日期范围')
-  if (form.minDelaySec > form.maxDelaySec) return ElMessage.warning('最小间隔不能大于最大间隔')
+  if (timingError.value) return ElMessage.warning(timingError.value)
   const payload = { ...form, fixedDateFrom: form.windowMode === 'fixed' ? form.fixedDateRange?.[0] : null, fixedDateTo: form.windowMode === 'fixed' ? form.fixedDateRange?.[1] : null }
+  if (form.restEvery === 0 && (!Number.isInteger(form.restMinSeconds) || !Number.isInteger(form.restMaxSeconds) || form.restMinSeconds > form.restMaxSeconds)) {
+    payload.restMinSeconds = restDefaults.restMinSeconds
+    payload.restMaxSeconds = restDefaults.restMaxSeconds
+  }
   saving.value = true
   try {
     if (form.id) await apiXiamenTaskUpdate(form.id, payload)
@@ -119,7 +153,7 @@ onUnmounted(() => clearInterval(timer))
     <el-table-column prop="name" label="任务" min-width="140" />
     <el-table-column label="航线" min-width="160" show-overflow-tooltip><template #default="{ row }">{{ row.routes.map(r => `${r.dpt}→${r.arr}`).join('、') }}</template></el-table-column>
     <el-table-column label="航班日期" min-width="175"><template #default="{ row }">{{ row.windowMode === 'rolling' ? `从 ${row.daysAhead} 天后起，连续 ${row.daysCount} 天` : `${row.fixedDateFrom} 至 ${row.fixedDateTo}` }}</template></el-table-column>
-    <el-table-column label="计划 / 间隔" width="145"><template #default="{ row }">每 {{ row.intervalDays }} 天 {{ row.timeOfDay }}<br><span class="hint">请求间隔 {{ row.minDelaySec }}–{{ row.maxDelaySec }} 秒</span></template></el-table-column>
+    <el-table-column label="计划 / 间隔" width="175"><template #default="{ row }">每 {{ row.intervalDays }} 天 {{ row.timeOfDay }}<br><span class="hint">请求间隔 {{ row.minDelaySec }}–{{ row.maxDelaySec }} 秒</span><br><span class="hint">{{ restSummary(row) }}</span></template></el-table-column>
     <el-table-column label="状态" width="105"><template #default="{ row }"><el-tag :type="active(row) ? 'warning' : row.enabled ? 'success' : 'info'">{{ active(row) ? names[row.status] : row.enabled ? '已启用' : '已停用' }}</el-tag><div class="hint">{{ names[row.lastStatus] || '' }}</div></template></el-table-column>
     <el-table-column label="下次执行" width="165"><template #default="{ row }">{{ row.nextRunAt?.replace('T', ' ') || '—' }}</template></el-table-column>
     <el-table-column label="操作" width="300" fixed="right"><template #default="{ row }">
@@ -140,9 +174,14 @@ onUnmounted(() => clearInterval(timer))
       <el-form-item v-if="form.windowMode === 'rolling'" label="日期范围"><div class="inline">从 <el-input-number v-model="form.daysAhead" :min="0" :max="90" style="width:110px" /> 天后起，连续 <el-input-number v-model="form.daysCount" :min="1" :max="30" style="width:110px" /> 天</div><div class="hint">例如从 1 天后起连续 7 天，就是明天至第 7 天；每次执行自动移动窗口。</div></el-form-item>
       <el-form-item v-else label="日期范围"><el-date-picker v-model="form.fixedDateRange" type="daterange" value-format="YYYY-MM-DD" start-placeholder="开始日期" end-placeholder="结束日期" range-separator="至" /><div class="hint">最多 30 天，已过去的日期自动跳过，整个日期段结束后自动停用。</div></el-form-item>
       <el-form-item label="执行计划"><div class="inline">每 <el-input-number v-model="form.intervalDays" :min="1" :max="30" style="width:110px" /> 天 <el-time-select v-model="form.timeOfDay" start="00:00" end="23:55" step="00:05" style="width:130px" /> 执行（北京时间）</div></el-form-item>
-      <el-form-item label="请求间隔"><div class="inline"><el-input-number v-model="form.minDelaySec" :min="30" :max="3600" style="width:130px" /> 至 <el-input-number v-model="form.maxDelaySec" :min="30" :max="3600" style="width:130px" /> 秒</div><div class="hint">首次也等待；每 10 次额外休息 3–5 分钟，所有厦航任务共用频率限制。</div></el-form-item>
+      <el-form-item label="请求间隔"><div class="inline"><el-input-number v-model="form.minDelaySec" :min="30" :max="3600" style="width:130px" /> 至 <el-input-number v-model="form.maxDelaySec" :min="30" :max="3600" style="width:130px" /> 秒</div><div class="hint">首次请求也按此间隔等待。</div></el-form-item>
+      <el-form-item label="额外休息">
+        <div class="inline">每 <el-input-number v-model="form.restEvery" aria-label="休息频率（请求次数）" :min="0" :max="maxRestValue" :precision="0" style="width:130px" /> 次请求</div>
+        <div v-if="form.restEvery > 0" class="inline" style="width:100%;margin-top:8px">休息 <el-input-number v-model="form.restMinSeconds" aria-label="最短休息秒数" :min="0" :max="maxRestValue" :precision="0" style="width:130px" /> 至 <el-input-number v-model="form.restMaxSeconds" aria-label="最长休息秒数" :min="0" :max="maxRestValue" :precision="0" style="width:130px" /> 秒</div>
+        <div class="hint">次数填 0 可关闭额外休息。所有厦航任务共用当日请求计数。</div>
+      </el-form-item>
       <el-form-item label="承运筛选"><el-checkbox v-model="form.mfOnly">仅保留每段均由厦航 MF 实际承运的优惠</el-checkbox></el-form-item>
-      <el-form-item label="执行量"><el-alert :closable="false" type="info" :title="`${form.routeIds.length} 条航线 × ${days} 天 = 最多 ${estimate.count} 次请求；约 ${estimate.minutes} 分钟（不含排队或冷却）`" /><div class="hint">不限制每日及单次任务的查询总数；按间隔串行执行，可随时停止。没有优惠的查询同样计入今日请求次数。</div></el-form-item>
+      <el-form-item label="执行量"><el-alert :closable="false" :type="timingError ? 'warning' : 'info'" :title="timingError || `${form.routeIds.length} 条航线 × ${days} 天 = 最多 ${estimate.count} 次请求，约 ${estimate.minutes} 分钟（含休息，不含排队或冷却）`" /><div class="hint">不限制每日及单次任务的查询总数；按间隔串行执行，可随时停止。没有优惠的查询同样计入今日请求次数。</div></el-form-item>
       <el-form-item label="定时启用"><el-switch v-model="form.enabled" /><span class="hint" style="margin-left:12px">默认停用，可先“执行一次”验证后再启用定时。</span></el-form-item>
     </el-form>
     <template #footer><el-button @click="dialog=false">取消</el-button><el-button type="primary" :loading="saving" @click="save">保存任务</el-button></template>

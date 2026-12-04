@@ -5,6 +5,7 @@ import random
 import time
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from typing import NamedTuple
 
 import httpx
 import browser_client
@@ -115,6 +116,12 @@ def retry_after_seconds(value, now):
             return 0
 
 
+class RequestRest(NamedTuple):
+    every: int = 10
+    min_seconds: int = 180
+    max_seconds: int = 300
+
+
 class RequestGate:
     """所有厦航入口共用一个锁；计数和冷却写库，重启不清空限制。"""
     def __init__(self, load=None, save=None, clock=None, sleep=None, uniform=None):
@@ -149,7 +156,7 @@ class RequestGate:
         if stopped and stopped():
             raise CollectionStopped("已停止；已完成的数据保留", "cancelled")
 
-    async def send(self, operation, min_delay=30, max_delay=60, stopped=None, progress=None):
+    async def send(self, operation, min_delay=30, max_delay=60, stopped=None, progress=None, rest=RequestRest()):
         # 调用方须持锁；首次请求同样等待，多个任务不会各自突发请求。
         state = self.state()
         self.check(state)
@@ -161,8 +168,10 @@ class RequestGate:
         state = self.state()
         self.check(state)
         state["count"] = state.get("count", 0) + 1
+        pause = (self.uniform(rest.min_seconds, rest.max_seconds)
+                 if rest.every and state["count"] % rest.every == 0 else 0)
         # 请求前持久化计数及保守的崩溃恢复间隔。
-        state["nextAllowed"] = self.clock() + 90
+        state["nextAllowed"] = self.clock() + max(90, pause)
         self.save(state)
         if progress:
             progress("正在查询厦航；浏览器模式最多等待 115 秒" if browser_client.enabled() else "正在查询厦航；单次最多等待 45 秒")
@@ -180,17 +189,15 @@ class RequestGate:
                 self.fail(state, kind, message, response.headers.get("retry-after"))
                 raise CollectionStopped(message, kind)
         except CollectionStopped as exc:
-            if exc.kind == "transient_network" and state["count"] % 10 == 0:
-                state["nextAllowed"] = max(state["nextAllowed"], self.clock() + self.uniform(180, 300))
+            if exc.kind == "transient_network" and pause:
+                state["nextAllowed"] = max(state["nextAllowed"], self.clock() + pause)
                 self.save(state)
             raise
         except httpx.HTTPError as exc:
             message = f"厦航网络请求失败（{type(exc).__name__}），已停止；15 分钟冷却后再检查"
             self.fail(state, "network", message)
             raise CollectionStopped(message, "network") from None
-        state["nextAllowed"] = self.clock() + self.uniform(lo, hi)
-        if state["count"] % 10 == 0:
-            state["nextAllowed"] = max(state["nextAllowed"], self.clock() + self.uniform(180, 300))
+        state["nextAllowed"] = self.clock() + max(self.uniform(lo, hi), pause)
         state["reason"] = ""
         self.save(state)
         return data
@@ -246,7 +253,7 @@ def query_result(query, rows, cached=False):
 
 
 async def collect(origin, destination, flight_date, mf_only=True, task_id=None,
-                  min_delay=30, max_delay=60, stopped=None, progress=None, manual=False):
+                  min_delay=30, max_delay=60, stopped=None, progress=None, manual=False, rest=RequestRest()):
     from db import SessionLocal
     if manual and gate.lock.locked():
         raise CollectionStopped("厦航已有查询正在等待或执行，请稍后查看任务进度", "busy")
@@ -281,7 +288,7 @@ async def collect(origin, destination, flight_date, mf_only=True, task_id=None,
             async with httpx.AsyncClient(timeout=45, follow_redirects=False) as client:
                 return await client.post(URL, headers=headers, json=request_body(origin, destination, flight_date))
         try:
-            data = await gate.send(operation, min_delay, max_delay, stopped, progress)
+            data = await gate.send(operation, min_delay, max_delay, stopped, progress, rest)
         except CollectionStopped as exc:
             if exc.kind != "session" or not browser_client.enabled():
                 raise
@@ -320,7 +327,7 @@ async def collect(origin, destination, flight_date, mf_only=True, task_id=None,
             gate.save(state)
             # The retry still passes the shared interval, count and stop checks.
             try:
-                data = await gate.send(operation, min_delay, max_delay, stopped, progress)
+                data = await gate.send(operation, min_delay, max_delay, stopped, progress, rest)
             except CollectionStopped as retry_error:
                 if retry_error.kind == "session":
                     gate.fail(gate.state(), "session", str(retry_error))

@@ -41,6 +41,9 @@ _MIGRATION_STATEMENTS = [
     "ALTER TABLE scrape_task ADD COLUMN fixed_date_to DATE NULL",
     "ALTER TABLE scrape_task ADD COLUMN weekdays VARCHAR(20) NOT NULL DEFAULT ''",
     "ALTER TABLE user ADD COLUMN is_admin TINYINT(1) NOT NULL DEFAULT 0",
+    "ALTER TABLE xiamen_task ADD COLUMN rest_every INT NOT NULL DEFAULT 10",
+    "ALTER TABLE xiamen_task ADD COLUMN rest_min_seconds INT NOT NULL DEFAULT 180",
+    "ALTER TABLE xiamen_task ADD COLUMN rest_max_seconds INT NOT NULL DEFAULT 300",
 ]
 
 

@@ -141,6 +141,14 @@ class GateTests(unittest.IsolatedAsyncioTestCase):
     async def test_batch_pause(self):
         for _ in range(11): await self.gate.send(self.ok)
         self.assertGreaterEqual(self.sent[10]-self.sent[9],180)
+    async def test_custom_rest_persists_across_tasks_and_disabled_rest_keeps_interval(self):
+        start = self.clock.now
+        for _ in range(2):
+            await self.gate.send(self.ok, rest=service.RequestRest(2, 130, 130))
+        for _ in range(10):
+            await self.gate.send(self.ok, rest=service.RequestRest(0, 180, 300))
+        self.assertEqual(self.sent[:3], [start+30, start+60, start+190])
+        self.assertEqual(self.sent[3:], [start+190+30*i for i in range(1, 10)])
     async def test_tenth_request_disconnect_still_counts_and_rests(self):
         for _ in range(9):
             await self.gate.send(self.ok)
@@ -538,6 +546,37 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         task=r.json()['data'];self.assertEqual(task['routes'],[{'id':1,'dpt':'SHA','arr':'MEL'}]);self.assertFalse(task['enabled'])
         for bad in ({'minDelaySec':0},{'daysCount':31},{'daysAhead':90,'daysCount':2},{'routeIds':[999]},{'routeIds':[3]}):
             self.assertIn(self.client.post('/api/xiamenair/tasks',json={**body,**bad}).status_code,[400,422])
+    async def test_task_rest_settings_persist_apply_and_survive_legacy_edits(self):
+        body = {"name": "rest test", "routeIds": [1], "daysCount": 1}
+        url = "/api/xiamenair/tasks"
+        task = self.client.post(url, json=body).json()["data"]
+        keys = ("restEvery", "restMinSeconds", "restMaxSeconds")
+        self.assertEqual([task[k] for k in keys], [10, 180, 300])
+        path = f"{url}/{task['id']}"
+        self.assertEqual(self.client.put(path, json=dict(body, restMinSeconds=400)).status_code, 400)
+        self.assertEqual(self.client.put(path, json=dict(body, restEvery=-1)).status_code, 422)
+        self.assertEqual(self.client.put(path, json=dict(body, restEvery=2, restMinSeconds=77, restMaxSeconds=81)).status_code, 200)
+        self.assertEqual(self.client.put(path, json=body).status_code, 200)
+        listed = self.client.get(url).json()["data"][0]
+        self.assertEqual([listed[k] for k in keys], [2, 77, 81])
+        fake = AsyncMock(return_value={"queryId":1, "rowCount":0, "cached":False, "message":"ok"})
+        with patch.object(service, "collect", fake):
+            await scheduler.run_task(task["id"], "manual")
+        self.assertEqual(fake.await_args.kwargs["rest"], service.RequestRest(2, 77, 81))
+        self.assertEqual(self.client.put(path, json=dict(body, restEvery=0)).status_code, 200)
+        with self.sessions() as session:
+            task = session.get(XiamenTask, task["id"])
+            log = session.query(XiamenTaskLog).one()
+            original = scheduler.selected_execution(session, task, log, "restart")
+            self.assertEqual([original[k] for k in keys], [2, 77, 81])
+            row = session.query(scheduler.AppSetting).filter_by(setting_key=scheduler.scope_key(log.id)).one()
+            old_scope = json.loads(row.setting_value)
+            for key in keys:
+                old_scope.pop(key)
+            row.setting_value = json.dumps(old_scope)
+            session.commit()
+            recovered = scheduler.selected_execution(session, task, log, "restart")
+            self.assertEqual([recovered[k] for k in keys], [10, 180, 300])
     async def test_collection_cache_and_secret_redaction(self):
         service.write_setting(service.SESSION_KEY,{'cookie':'secret-cookie','uds':'secret-uds'})
         fake_gate=service.RequestGate()

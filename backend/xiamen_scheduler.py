@@ -49,7 +49,8 @@ def scope_key(log_id):
 
 def task_scope(task, today=None):
     return {"routes": copy.deepcopy(task.routes), "dates": [str(d) for d in task_dates(task, today)],
-            "mfOnly": bool(task.mf_only), "minDelaySec": task.min_delay_sec, "maxDelaySec": task.max_delay_sec}
+            "mfOnly": bool(task.mf_only), "minDelaySec": task.min_delay_sec, "maxDelaySec": task.max_delay_sec,
+            "restEvery": task.rest_every, "restMinSeconds": task.rest_min_seconds, "restMaxSeconds": task.rest_max_seconds}
 
 
 def selected_execution(db, task, log, action):
@@ -58,6 +59,10 @@ def selected_execution(db, task, log, action):
     row = db.query(AppSetting).filter_by(setting_key=scope_key(log.id)).first()
     legacy = row is None
     scope = json.loads(row.setting_value) if row else task_scope(task, log.started_at.date())
+    # Snapshots created before these options existed used the original fixed policy.
+    scope.setdefault("restEvery", 10)
+    scope.setdefault("restMinSeconds", 180)
+    scope.setdefault("restMaxSeconds", 300)
     keys = {(r['dpt'], r['arr'], d) for r in scope['routes'] for d in scope['dates']}
     if legacy and (len(keys) != log.total or any(
             (d.get('dpt'), d.get('arr'), d.get('flightDate')) not in keys for d in log.detail or [])):
@@ -127,7 +132,7 @@ async def control_task(task_id):
         _controls.discard(task_id)
 
 
-async def collect_task_item(item, flight_date, mf_only, task_id, lo, hi, progress):
+async def collect_task_item(item, flight_date, mf_only, task_id, lo, hi, rest, progress):
     def stopped():
         return stop_requested(task_id)
 
@@ -144,7 +149,7 @@ async def collect_task_item(item, flight_date, mf_only, task_id, lo, hi, progres
         try:
             result = await xiamenair.collect(
                 item["dpt"], item["arr"], flight_date, mf_only, task_id, lo, hi,
-                stopped=stopped, progress=lambda msg: progress(retry_label + msg))
+                stopped=stopped, progress=lambda msg: progress(retry_label + msg), rest=rest)
         except xiamenair.LoginRetry as exc:
             if exc.reason == "cooldown":
                 if login_cooldown_waited:
@@ -219,6 +224,7 @@ async def run_task(task_id, trigger, execution=None):
                 dates = [date.fromisoformat(d) for d in config['dates'] if date.fromisoformat(d) >= xiamenair.now_cn().date()]
                 routes = list(config['routes'])
                 mf_only, lo, hi = config['mfOnly'], config['minDelaySec'], config['maxDelaySec']
+                rest = xiamenair.RequestRest(config['restEvery'], config['restMinSeconds'], config['restMaxSeconds'])
                 saved_scope = db.query(AppSetting).filter_by(setting_key=scope_key(log_id)).one()
                 saved_scope.setting_value = json.dumps(dict(config, dates=[str(d) for d in dates]))
                 previous = db.query(XiamenTaskLog).filter(
@@ -267,7 +273,7 @@ async def run_task(task_id, trigger, execution=None):
                         continue
                     try:
                         item_message = await collect_task_item(
-                            item, flight_date, mf_only, task_id, lo, hi, lambda msg: progress(prefix + msg))
+                            item, flight_date, mf_only, task_id, lo, hi, rest, lambda msg: progress(prefix + msg))
                     except xiamenair.CollectionStopped as e:
                         item["error"] = str(e)
                         detail.append(item)

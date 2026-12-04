@@ -9,7 +9,7 @@ import json
 import math
 import time
 from pathlib import Path
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import date, timedelta
 from urllib.parse import urlparse, urlencode
 
@@ -29,6 +29,7 @@ maintenance = True  # Restart always requires explicit operator handover.
 operator_maintenance = True
 AUTO_LOGIN_INTERVAL = 900
 MANUAL_LOGIN_INTERVAL = 60
+IDLE_LOGIN_CLICK_SECONDS = 10
 RETRYABLE_LOGIN_FAILURES = {"transient_before_submit", "unconfirmed_after_submit"}
 last_error = ""
 login_state = {"status": "unknown", "message": "尚未验证登录"}
@@ -389,6 +390,60 @@ async def find_member_page(page, verified):
     raise LoginFormError("transient_before_submit", "未加载出官网会员登录表单，本次未提交")
 
 
+@asynccontextmanager
+async def watch_login_click(page, button):
+    """Only offer a second click while the original form is still idle."""
+    active = asyncio.Event()
+    def mark_active(_):
+        active.set()
+
+    def requested(request):
+        try:
+            if request.frame.page != page:
+                return  # The home tab can be polling while the login tab is idle.
+        except Exception:
+            pass  # A request without an attributable frame might be this login.
+        active.set()
+
+    # A form submit or a loading indicator can precede the network request.
+    form = await button.evaluate_handle("""button => {
+        const doc = button.ownerDocument;
+        const panel = button.closest('form') || button.parentElement;
+        const busy = () => button.matches(':disabled, [aria-disabled=true]') ||
+            !!button.closest('[aria-busy=true]') || !!panel.querySelector('[aria-busy=true]');
+        let started = busy();
+        const submitted = () => { started = true; };
+        doc.addEventListener('submit', submitted, true);
+        const observer = new MutationObserver(records => {
+            if (busy() || records.some(r => r.oldValue === 'true' ||
+                (r.target === button && r.attributeName === 'disabled'))) started = true;
+        });
+        observer.observe(panel, {subtree: true, attributes: true, attributeOldValue: true,
+            attributeFilter: ['disabled', 'aria-disabled', 'aria-busy']});
+        return {
+            idle: () => button.isConnected && !started && !busy(),
+            close: () => { observer.disconnect(); doc.removeEventListener('submit', submitted, true); }
+        };
+    }""")
+    listeners = [(page.context, "request", requested), (page.context, "page", mark_active),
+                 *((page, event, mark_active) for event in ("framenavigated", "close", "crash", "websocket"))]
+    for emitter, event, callback in listeners:
+        emitter.on(event, callback)
+    async def idle():
+        return (not active.is_set() and is_login_url(page.url) and
+                await form.evaluate("state => state.idle()") and not active.is_set())
+    try:
+        yield idle
+    finally:
+        for emitter, event, callback in listeners:
+            emitter.remove_listener(event, callback)
+        try:
+            await form.evaluate("state => state.close()")
+            await form.dispose()
+        except Exception:
+            pass  # Navigation or a closed tab already discarded the listener.
+
+
 async def perform_login(page, account, password, sms_code=None, *, consent=False, refresh_form=False):
     global login_state
     submitted = False
@@ -466,19 +521,34 @@ async def perform_login(page, account, password, sms_code=None, *, consent=False
                 if issue and (issue[0] in ("expired", "restricted", "captcha") or
                               (sms_code is None and issue[0] in ("sms_required", "sms_invalid"))):
                     return fail("transient_before_submit" if issue[0] == "expired" else issue[0], issue[1])
-                submitted = True  # A timeout during click may follow dispatch.
-                await button.click(timeout=5000)
-                for _ in range(70):
-                    if verified.is_set():
-                        return True
-                    issue = await visible_login_issue(page)
-                    if issue:
-                        kind, message = issue
-                        if sms_code is None or kind != "sms_required":
-                            return fail("unconfirmed_after_submit" if kind == "expired" else kind, message)
-                    await asyncio.sleep(0.5)
+                watcher = watch_login_click(page, button) if sms_code is None else nullcontext(None)
+                async with watcher as idle:
+                    submitted = True  # A timeout during click may follow dispatch.
+                    await button.click(timeout=5000)
+                    retry_at = time.monotonic() + IDLE_LOGIN_CLICK_SECONDS if idle else None
+                    for _ in range(70):
+                        if verified.is_set():
+                            return True
+                        issue = await visible_login_issue(page)
+                        if issue:
+                            kind, message = issue
+                            if sms_code is None or kind != "sms_required":
+                                return fail("unconfirmed_after_submit" if kind == "expired" else kind, message)
+                        if retry_at is not None and time.monotonic() >= retry_at:
+                            retry_at = None
+                            if (await idle() and await button.is_visible() and await button.is_enabled()
+                                    and await login_id.is_editable() and await secret.is_editable()
+                                    and await login_id.input_value() == account and await secret.input_value() == password):
+                                await confirm_login_agreement(panel, consent)
+                                await button.click(trial=True, timeout=3000)
+                                if not verified.is_set() and not await visible_login_issue(page) and await idle():
+                                    login_state = {"status": "logging_in", "message": "第一次点击后表单没有响应，正在再次点击登录"}
+                                    await button.click(timeout=5000)
+                        await asyncio.sleep(0.5)
                 return fail("unconfirmed_after_submit", "已提交登录，尚未收到官网会员状态确认")
     except LoginFormError as exc:
+        if submitted and exc.kind == "transient_before_submit":
+            return fail("unconfirmed_after_submit", "已尝试登录，会员协议状态有变化，等待官网会员确认")
         return fail(exc.kind, str(exc))
     except Exception as exc:
         if submitted:

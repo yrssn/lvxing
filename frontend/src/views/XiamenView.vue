@@ -87,7 +87,7 @@ onUnmounted(() => clearInterval(timer))
         <el-tag v-else :type="state.configured && !state.blocked ? 'success' : 'warning'">{{ state.blocked ? '会话待更新' : state.configured ? (state.collector === 'miniapp' ? '小程序模式（试验）' : state.collector === 'browser' ? '浏览器模式' : '会话已配置') : '会话未配置' }}</el-tag>
         <el-tag v-if="state.cooldownUntil" type="danger">冷却至 {{ state.cooldownUntil.slice(0,19).replace('T',' ') }}</el-tag>
         <el-tag v-else-if="state.busy || state.loginBusy" type="warning">{{ state.loginBusy ? '正在处理账号登录' : '正在等待 / 采集' }}</el-tag>
-        <span>串行查询 · 默认间隔 30–60 秒 · 每 10 次休息 3–5 分钟</span>
+        <span>串行查询 · 请求间隔和额外休息可在任务中设置</span>
       </div>
       <el-alert v-if="state.blocked || state.cooldownUntil" :title="state.reason" type="warning" :closable="false" show-icon style="margin-top:14px" />
     </el-card>
@@ -133,7 +133,7 @@ onUnmounted(() => clearInterval(timer))
           </el-table>
           <el-pagination v-model:current-page="filter.page" :page-size="filter.pageSize" :total="total" layout="total, prev, pager, next" @current-change="load()" style="margin-top:18px" />
         </div>
-        <div v-if="tab === 'tasks'"><XiamenTasks v-if="tab === 'tasks'" :routes="routes" @refresh="refreshState" /><el-button link type="primary" @click="loadRoutes">刷新可用航线列表</el-button></div>
+        <div v-if="tab === 'tasks'"><XiamenTasks v-if="tab === 'tasks'" :routes="routes" :today-count="state.todayCount || 0" @refresh="refreshState" /><el-button link type="primary" @click="loadRoutes">刷新可用航线列表</el-button></div>
         <div v-if="tab === 'settings'"><XiamenSettings :state="state" @saved="refreshState" /></div>
       </div>
     </el-card>

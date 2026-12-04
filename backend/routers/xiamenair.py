@@ -56,6 +56,9 @@ class TaskIn(BaseModel):
     timeOfDay: str = "09:00"
     minDelaySec: int = Field(default=30, ge=30, le=3600)
     maxDelaySec: int = Field(default=60, ge=30, le=3600)
+    restEvery: int = Field(default=10, ge=0, le=2147483647, strict=True)
+    restMinSeconds: int = Field(default=180, ge=0, le=2147483647, strict=True)
+    restMaxSeconds: int = Field(default=300, ge=0, le=2147483647, strict=True)
     mfOnly: bool = True
     enabled: bool = False
 
@@ -200,6 +203,7 @@ def serialize_task(t):
             "fixedDateTo": str(t.fixed_date_to) if t.fixed_date_to else None,
             "intervalDays": t.interval_days, "timeOfDay": t.time_of_day.strftime("%H:%M"),
             "minDelaySec": t.min_delay_sec, "maxDelaySec": t.max_delay_sec, "mfOnly": bool(t.mf_only),
+            "restEvery": t.rest_every, "restMinSeconds": t.rest_min_seconds, "restMaxSeconds": t.rest_max_seconds,
             "enabled": bool(t.enabled), "status": t.status, "lastStatus": t.last_status,
             "nextRunAt": t.next_run_at.isoformat() if t.next_run_at else None,
             "lastRunAt": t.last_run_at.isoformat() if t.last_run_at else None}
@@ -210,6 +214,15 @@ def apply_task(db, task, body):
         raise HTTPException(400, "任务名称不能为空")
     if body.minDelaySec > body.maxDelaySec:
         raise HTTPException(400, "最小间隔不能大于最大间隔")
+    # Older clients omit all rest fields when updating an existing task.
+    def rest_value(field, column):
+        return getattr(body, field) if task.id is None or field in body.model_fields_set else getattr(task, column)
+
+    rest_every = rest_value("restEvery", "rest_every")
+    rest_min = rest_value("restMinSeconds", "rest_min_seconds")
+    rest_max = rest_value("restMaxSeconds", "rest_max_seconds")
+    if rest_min > rest_max:
+        raise HTTPException(400, "额外休息的最短时长不能大于最长时长")
     if body.windowMode not in ("rolling", "fixed"):
         raise HTTPException(400, "日期模式无效")
     try:
@@ -245,6 +258,7 @@ def apply_task(db, task, body):
     task.fixed_date_to = (body.fixedDateTo or body.fixedDateFrom) if body.windowMode == "fixed" else None
     task.interval_days, task.time_of_day = body.intervalDays, tod
     task.min_delay_sec, task.max_delay_sec = body.minDelaySec, body.maxDelaySec
+    task.rest_every, task.rest_min_seconds, task.rest_max_seconds = rest_every, rest_min, rest_max
     task.mf_only, task.enabled = int(body.mfOnly), int(body.enabled)
     task.next_run_at = scheduler.next_time(task) if task.enabled else None
 

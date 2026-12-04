@@ -78,6 +78,57 @@ class LoginDomTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.member_calls,0)
         self.assertEqual(len(self.ctx.pages),2)
 
+    async def submit_with_handler(self, handler):
+        self.form = FORM + f"""<script>
+            document.querySelector('#member button').onclick = async () => {{
+                window.attempts++;
+                {handler}
+            }};
+        </script>"""
+        await self.page.goto(worker.LOGIN_URL)
+        with patch.object(worker, "context", self.ctx), patch.object(worker, "IDLE_LOGIN_CLICK_SECONDS", 0.5):
+            return await worker.perform_login(self.page, "local", "test", consent=True)
+
+    async def test_first_idle_click_gets_one_more_click(self):
+        success = await self.submit_with_handler(f"""
+            if (window.attempts === 2 && document.querySelector('#agree').checked)
+                await fetch('{MEM}');
+        """)
+        self.assertTrue(success, worker.login_state)
+        self.assertEqual(await self.page.evaluate("window.attempts"), 2)
+        self.assertEqual(self.member_calls, 1)
+
+    async def test_idle_login_button_is_never_clicked_a_third_time(self):
+        success = await self.submit_with_handler("""
+            if (window.attempts === 1)
+                setTimeout(() => document.body.append('请拖动滑块'), 4000);
+            if (window.attempts > 2) document.body.append('请拖动滑块');
+        """)
+        self.assertFalse(success)
+        self.assertEqual(await self.page.evaluate("window.attempts"), 2)
+        self.assertEqual(self.member_calls, 0)
+
+    async def test_sent_password_request_waits_for_delayed_confirmation(self):
+        posts = []
+        async def accept(route):
+            posts.append(route.request.method)
+            await route.fulfill(status=200, body="ok")
+        await self.ctx.route("**/fixture-auth", accept)
+        success = await self.submit_with_handler(f"""
+            await fetch('/fixture-auth', {{method: 'POST'}});
+            setTimeout(() => fetch('{MEM}'), 2200);
+        """)
+        self.assertTrue(success, worker.login_state)
+        self.assertEqual(await self.page.evaluate("window.attempts"), 1)
+        self.assertEqual(posts, ["POST"])
+
+    async def test_first_click_showing_verification_preserves_form(self):
+        success = await self.submit_with_handler("document.body.append('请拖动滑块');")
+        self.assertFalse(success)
+        self.assertEqual(await self.page.evaluate("window.attempts"), 1)
+        self.assertEqual(self.login_gets, 1)
+        self.assertEqual(self.member_calls, 0)
+
     async def test_inert_agreement_cannot_submit(self):
         self.form = FORM.replace('type="checkbox" hidden','type="checkbox" onclick="event.preventDefault()" hidden')
         await self.page.goto(worker.LOGIN_URL)
