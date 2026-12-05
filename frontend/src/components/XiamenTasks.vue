@@ -17,7 +17,7 @@ const names = { idle: '空闲', queued: '排队中', running: '采集中', stopp
 const active = (t) => ['queued', 'running', 'stopping'].includes(t.status)
 const restDefaults = { restEvery: 10, restMinSeconds: 180, restMaxSeconds: 300 }
 const maxRestValue = 2147483647
-const fresh = () => ({ id: null, name: '', routeIds: [], windowMode: 'rolling', daysAhead: 1, daysCount: 7, fixedDateRange: [], intervalDays: 1, timeOfDay: '09:00', minDelaySec: 30, maxDelaySec: 60, ...restDefaults, mfOnly: true, enabled: false })
+const fresh = () => ({ id: null, name: '', routeIds: [], windowMode: 'rolling', daysAhead: 1, daysCount: 7, fixedDateRange: [], intervalDays: 1, timeOfDay: '09:00', minDelaySec: 30, maxDelaySec: 60, ...restDefaults, repeatCollection: false, failureRetryHours: 2, mfOnly: true, enabled: false })
 const form = reactive(fresh())
 const days = computed(() => form.windowMode === 'rolling' ? form.daysCount : form.fixedDateRange?.length === 2 ? Math.round((new Date(form.fixedDateRange[1]) - new Date(form.fixedDateRange[0])) / 86400000) + 1 : 0)
 function restSummary(task) {
@@ -27,6 +27,13 @@ function restSummary(task) {
   const divisor = minutes ? 60 : 1
   const duration = restMinSeconds === restMaxSeconds ? restMinSeconds / divisor : `${restMinSeconds / divisor}–${restMaxSeconds / divisor}`
   return `每 ${restEvery} 次休息 ${duration} ${minutes ? '分钟' : '秒'}`
+}
+function detailSource(item) {
+  if (item.skipped) return '已跳过'
+  if (item.error) return '查询失败'
+  if (item.resumed) return '续跑沿用'
+  if (item.reuse === 'history') return '近 30 天复用'
+  return item.cached ? '10 分钟缓存' : '查询'
 }
 const timingError = computed(() => {
   if (![form.minDelaySec, form.maxDelaySec].every(Number.isInteger)) return '请填写请求间隔'
@@ -89,7 +96,7 @@ async function action(task, kind) {
       await apiXiamenTaskDelete(task.id)
       if (logTask.value?.id === task.id) drawer.value = false
     } else if (kind === 'restart') {
-      await ElMessageBox.confirm('从头重新执行当前任务？运行中的任务会先停止，不沿用断点；历史报价保留，有效缓存仍会复用。登录和冷却限制仍然生效。', '重新执行', { type: 'warning' })
+      await ElMessageBox.confirm('从头重新执行当前任务？运行中的任务会先停止，不沿用断点；将按当前任务的重复采集设置执行。登录和冷却限制仍然生效。', '重新执行', { type: 'warning' })
       const result = await apiXiamenTaskRestart(task.id); ElMessage.success(result.message)
     } else if (kind === 'run') {
       const result = await apiXiamenTaskRun(task.id); ElMessage.success(result.message)
@@ -120,7 +127,7 @@ async function executeLog(row, kind) {
     if (!data.remaining) return ElMessage.info('此记录没有待完成查询，可以选择重新执行此记录')
     const scope = `${data.routes.map(r => r.dpt + '→' + r.arr).join('、')}，${data.dates[0]} 至 ${data.dates[data.dates.length - 1]}。请求间隔 ${data.minDelaySec}–${data.maxDelaySec} 秒，${restSummary(data)}`
     const note = data.legacy ? '旧记录未保存完整参数：按当前任务配置及原执行日期恢复，不能保证未记录部分与当时完全相同。' : '使用该记录保存的参数，不改变当前任务配置。'
-    await ElMessageBox.confirm(`选中：${row.startedAt.replace('T', ' ')}（#${row.id}）。${scope}。${note} 本次待查询 ${data.remaining} 项，保留已完成 ${data.total - data.remaining} 项。将生成新记录，原记录保留；有效缓存仍可复用。`, kind === 'resume' ? '从此记录继续' : '重新执行此记录', { type: 'warning', confirmButtonText: '确认执行' })
+    await ElMessageBox.confirm(`选中：${row.startedAt.replace('T', ' ')}（#${row.id}）。${scope}。${note} 本次待查询 ${data.remaining} 项，保留已完成 ${data.total - data.remaining} 项。重复采集${data.repeatCollection ? '已开启' : '已关闭，复用近 30 天的结果'}。将生成新记录。`, kind === 'resume' ? '从此记录继续' : '重新执行此记录', { type: 'warning', confirmButtonText: '确认执行' })
     const result = await apiXiamenLogExecute(taskId, row.id, { action: kind, allowLegacy: data.legacy })
     ElMessage.success(result.message)
     await load(); await showLogs(logTask.value); emit('refresh')
@@ -150,14 +157,15 @@ onUnmounted(() => clearInterval(timer))
 <template>
   <div class="toolbar"><div><strong>厦航采集任务</strong><p class="hint">独立调度和日志，只采集限时优惠。航线从已有列表选择，保存为出发/到达快照。</p></div><el-button type="primary" @click="edit()">新建厦航任务</el-button></div>
   <el-table :data="tasks" border v-loading="loading" empty-text="暂无厦航任务，建议先建一条航线、未来 3–7 天的小任务">
-    <el-table-column prop="name" label="任务" min-width="140" />
+    <el-table-column label="任务" min-width="140"><template #default="{ row }">{{ row.name }}<div class="hint">{{ row.repeatCollection ? '重复采集已开启' : '近 30 天去重' }}</div></template></el-table-column>
     <el-table-column label="航线" min-width="160" show-overflow-tooltip><template #default="{ row }">{{ row.routes.map(r => `${r.dpt}→${r.arr}`).join('、') }}</template></el-table-column>
     <el-table-column label="航班日期" min-width="175"><template #default="{ row }">{{ row.windowMode === 'rolling' ? `从 ${row.daysAhead} 天后起，连续 ${row.daysCount} 天` : `${row.fixedDateFrom} 至 ${row.fixedDateTo}` }}</template></el-table-column>
     <el-table-column label="计划 / 间隔" width="175"><template #default="{ row }">每 {{ row.intervalDays }} 天 {{ row.timeOfDay }}<br><span class="hint">请求间隔 {{ row.minDelaySec }}–{{ row.maxDelaySec }} 秒</span><br><span class="hint">{{ restSummary(row) }}</span></template></el-table-column>
     <el-table-column label="状态" width="105"><template #default="{ row }"><el-tag :type="active(row) ? 'warning' : row.enabled ? 'success' : 'info'">{{ active(row) ? names[row.status] : row.enabled ? '已启用' : '已停用' }}</el-tag><div class="hint">{{ names[row.lastStatus] || '' }}</div></template></el-table-column>
-    <el-table-column label="下次执行" width="165"><template #default="{ row }">{{ row.nextRunAt?.replace('T', ' ') || '—' }}</template></el-table-column>
+    <el-table-column label="下次执行" width="165"><template #default="{ row }">{{ row.nextRunAt?.replace('T', ' ') || '—' }}<div v-if="row.retryLogId" class="hint">等待续跑记录 #{{ row.retryLogId }}</div></template></el-table-column>
     <el-table-column label="操作" width="300" fixed="right"><template #default="{ row }">
       <el-button v-if="active(row)" link type="danger" :disabled="row.status === 'stopping'" @click="action(row, 'stop')">停止本次</el-button>
+      <el-button v-else-if="row.retryLogId" link type="danger" @click="action(row, 'stop')">取消重试</el-button>
       <el-button v-else link type="success" :disabled="operating" @click="action(row, 'run')">执行 / 续跑</el-button>
       <el-button link type="warning" :disabled="operating" @click="action(row, 'restart')">重新执行</el-button>
       <el-button link type="primary" @click="showLogs(row)">进度 / 日志</el-button>
@@ -180,8 +188,12 @@ onUnmounted(() => clearInterval(timer))
         <div v-if="form.restEvery > 0" class="inline" style="width:100%;margin-top:8px">休息 <el-input-number v-model="form.restMinSeconds" aria-label="最短休息秒数" :min="0" :max="maxRestValue" :precision="0" style="width:130px" /> 至 <el-input-number v-model="form.restMaxSeconds" aria-label="最长休息秒数" :min="0" :max="maxRestValue" :precision="0" style="width:130px" /> 秒</div>
         <div class="hint">次数填 0 可关闭额外休息。所有厦航任务共用当日请求计数。</div>
       </el-form-item>
+      <el-form-item label="重复采集"><el-switch v-model="form.repeatCollection" aria-label="重复采集" /><div class="hint">默认复用近 30 天同渠道、同航线、同航班日期和承运筛选的成功结果，含零优惠。开启后重新查询。</div></el-form-item>
       <el-form-item label="承运筛选"><el-checkbox v-model="form.mfOnly">仅保留每段均由厦航 MF 实际承运的优惠</el-checkbox></el-form-item>
       <el-form-item label="执行量"><el-alert :closable="false" :type="timingError ? 'warning' : 'info'" :title="timingError || `${form.routeIds.length} 条航线 × ${days} 天 = 最多 ${estimate.count} 次请求，约 ${estimate.minutes} 分钟（含休息，不含排队或冷却）`" /><div class="hint">不限制每日及单次任务的查询总数；按间隔串行执行，可随时停止。没有优惠的查询同样计入今日请求次数。</div></el-form-item>
+      <el-form-item label="失败后重试"><el-input-number v-model="form.failureRetryHours" :min="0" :max="720" :precision="0" /> 小时后
+        <div class="hint">网络故障或登录未确认时，按原记录自动续跑一次。填 0 可关闭。验证码需人工处理。</div>
+      </el-form-item>
       <el-form-item label="定时启用"><el-switch v-model="form.enabled" /><span class="hint" style="margin-left:12px">默认停用，可先“执行一次”验证后再启用定时。</span></el-form-item>
     </el-form>
     <template #footer><el-button @click="dialog=false">取消</el-button><el-button type="primary" :loading="saving" @click="save">保存任务</el-button></template>
@@ -202,12 +214,12 @@ onUnmounted(() => clearInterval(timer))
           <el-table-column label="航线"><template #default="{ row: d }">{{ d.dpt }}→{{ d.arr }}</template></el-table-column>
           <el-table-column prop="flightDate" label="日期" />
           <el-table-column prop="rowCount" label="优惠数" />
-          <el-table-column label="来源"><template #default="{ row: d }">{{ d.skipped ? '已跳过' : d.cached ? '10 分钟缓存' : '查询' }}</template></el-table-column>
-          <el-table-column label="说明" min-width="220"><template #default="{ row: d }">{{ d.error || (d.retryCount ? '自动重试 ' + d.retryCount + ' 次后成功' : '') }}</template></el-table-column>
+          <el-table-column label="来源"><template #default="{ row: d }">{{ detailSource(d) }}</template></el-table-column>
+          <el-table-column label="说明" min-width="220"><template #default="{ row: d }">{{ d.error || (d.capturedAt ? '原采集时间 ' + d.capturedAt.replace('T', ' ') : '') || (d.retryCount ? '自动重试 ' + d.retryCount + ' 次后成功' : '') }}</template></el-table-column>
         </el-table>
       </template></el-table-column>
       <el-table-column label="开始时间" width="165"><template #default="{ row }">{{ row.startedAt.replace('T',' ') }}</template></el-table-column>
-      <el-table-column label="触发" width="100"><template #default="{ row }">{{ ({restart:'重新执行',manual:'手动',schedule:'定时',resume_log:'指定续跑',rerun_log:'指定重跑'})[row.trigger] || row.trigger }}</template></el-table-column>
+      <el-table-column label="触发" width="100"><template #default="{ row }">{{ ({retry:'失败后重试',restart:'重新执行',manual:'手动',schedule:'定时',resume_log:'指定续跑',rerun_log:'指定重跑'})[row.trigger] || row.trigger }}</template></el-table-column>
       <el-table-column label="状态" width="95"><template #default="{ row }">{{ names[row.status] || row.status }}</template></el-table-column>
       <el-table-column label="进度" width="90"><template #default="{ row }">{{ row.completed }}/{{ row.total }}</template></el-table-column>
       <el-table-column prop="offerCount" label="优惠数" width="80" />

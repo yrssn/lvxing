@@ -49,7 +49,8 @@ def scope_key(log_id):
 
 def task_scope(task, today=None):
     return {"routes": copy.deepcopy(task.routes), "dates": [str(d) for d in task_dates(task, today)],
-            "mfOnly": bool(task.mf_only), "minDelaySec": task.min_delay_sec, "maxDelaySec": task.max_delay_sec,
+            "mfOnly": bool(task.mf_only), "repeatCollection": bool(task.repeat_collection),
+            "minDelaySec": task.min_delay_sec, "maxDelaySec": task.max_delay_sec,
             "restEvery": task.rest_every, "restMinSeconds": task.rest_min_seconds, "restMaxSeconds": task.rest_max_seconds}
 
 
@@ -61,6 +62,7 @@ def selected_execution(db, task, log, action):
     scope = json.loads(row.setting_value) if row else task_scope(task, log.started_at.date())
     # Snapshots created before these options existed used the original fixed policy.
     scope.setdefault("restEvery", 10)
+    scope.setdefault("repeatCollection", False)
     scope.setdefault("restMinSeconds", 180)
     scope.setdefault("restMaxSeconds", 300)
     keys = {(r['dpt'], r['arr'], d) for r in scope['routes'] for d in scope['dates']}
@@ -74,11 +76,12 @@ def selected_execution(db, task, log, action):
         raise xiamenair.CollectionStopped("此记录的航班日期已过期，没有可执行的查询", "configuration")
     resumed = []
     if action == 'resume':
+        sources = xiamenair.query_sources(xiamenair.miniapp.selected())
         seen = set()
-        for item in log.detail or []:
+        for item in (log.detail or []) + scope.get('resumed', []):
             key = (item.get('dpt'), item.get('arr'), item.get('flightDate'))
             snapshot = db.get(XiamenQuery, item['queryId']) if item.get('queryId') else None
-            if (key in keys and key not in seen and snapshot and bool(snapshot.mf_only) == scope['mfOnly']
+            if (key in keys and key not in seen and snapshot and snapshot.source in sources and bool(snapshot.mf_only) == scope['mfOnly']
                     and (snapshot.dpt, snapshot.arr, str(snapshot.flight_date)) == key):
                 resumed.append(copy.deepcopy(item)); seen.add(key)
     return dict(scope, resumed=resumed, sourceLogId=log.id, legacy=legacy,
@@ -90,8 +93,33 @@ def enqueue(task_id, trigger="manual", controlled=False, execution=None):
     if task_id in _controls and not controlled:
         return False
     with SessionLocal() as db:
-        count = db.query(XiamenTask).filter(XiamenTask.id == task_id, XiamenTask.status == "idle").update(
-            {"status": "queued", "stop_requested": 0})
+        ready = db.query(XiamenTask).filter_by(id=task_id, status="idle")
+        updates = {"status": "queued", "stop_requested": 0, "retry_log_id": None}
+        if trigger == "schedule":
+            task = ready.filter(XiamenTask.next_run_at <= xiamenair.now_cn()).first()
+            if not task:
+                return False
+            ready = ready.filter_by(next_run_at=task.next_run_at, retry_log_id=task.retry_log_id)
+            if task.retry_log_id:
+                source = db.get(XiamenTaskLog, task.retry_log_id)
+                try:
+                    if not source or source.task_id != task.id:
+                        raise xiamenair.CollectionStopped("原执行记录已删除", "configuration")
+                    execution = selected_execution(db, task, source, "resume")
+                except xiamenair.CollectionStopped as exc:
+                    if source and source.task_id == task.id:
+                        source.message = f"延时续跑已取消。{exc}"
+                    ready.update({"retry_log_id": None, "next_run_at": next_time(task) if task.enabled else None})
+                    db.commit()
+                    return False
+                trigger = "retry"
+            else:
+                ready = ready.filter_by(enabled=1)
+        else:
+            task = ready.first()
+            if task and task.retry_log_id:
+                updates["next_run_at"] = next_time(task) if task.enabled else None
+        count = ready.update(updates)
         db.commit()
     if not count:
         return False
@@ -132,7 +160,7 @@ async def control_task(task_id):
         _controls.discard(task_id)
 
 
-async def collect_task_item(item, flight_date, mf_only, task_id, lo, hi, rest, progress):
+async def collect_task_item(item, flight_date, mf_only, task_id, lo, hi, rest, repeat_collection, progress, fresh_login=False):
     def stopped():
         return stop_requested(task_id)
 
@@ -149,16 +177,19 @@ async def collect_task_item(item, flight_date, mf_only, task_id, lo, hi, rest, p
         try:
             result = await xiamenair.collect(
                 item["dpt"], item["arr"], flight_date, mf_only, task_id, lo, hi,
-                stopped=stopped, progress=lambda msg: progress(retry_label + msg), rest=rest)
+                stopped=stopped, progress=lambda msg: progress(retry_label + msg), rest=rest,
+                repeat_collection=repeat_collection, **({"fresh_login": True} if fresh_login else {}))
         except xiamenair.LoginRetry as exc:
+            if exc.reason != "cooldown":
+                fresh_login = False
             if exc.reason == "cooldown":
                 if login_cooldown_waited:
-                    raise xiamenair.CollectionStopped(f"登录仍在冷却，请检查采集端时间。{exc}", "session") from None
+                    raise xiamenair.CollectionStopped(f"登录仍在冷却。{exc}", "login_retry") from None
                 login_cooldown_waited = True
                 action = "等待登录间隔"
             else:
                 if login_retry_used:
-                    raise xiamenair.CollectionStopped(f"自动恢复登录后仍未成功。{exc}", "session") from None
+                    raise xiamenair.CollectionStopped(f"自动恢复登录后仍未成功。{exc}", "login_retry") from None
                 login_retry_used = True
                 action = "将复核官网会员状态" if exc.reason == "unconfirmed_after_submit" else "将重新打开登录页再试一次"
             until = xiamenair.gate.clock() + exc.delay
@@ -179,6 +210,8 @@ async def collect_task_item(item, flight_date, mf_only, task_id, lo, hi, rest, p
             attempt += 1
         else:
             item.update(queryId=result["queryId"], rowCount=result["rowCount"], cached=result["cached"])
+            if result.get("reuse") == "history":
+                item.update(reuse="history", capturedAt=result["capturedAt"])
             return result["message"]
 
 
@@ -186,6 +219,7 @@ async def run_task(task_id, trigger, execution=None):
     from db import SessionLocal
     log_id = None
     status, message, detail = "success", "", []
+    failure_kind = None
     completed = offer_count = total = 0
     # 日志在进入队列时建立，排队任务也能查看状态。
     with SessionLocal() as db:
@@ -237,12 +271,14 @@ async def run_task(task_id, trigger, execution=None):
                 if (execution is None and trigger != "restart" and previous and previous.started_at.date() == xiamenair.now_cn().date()
                         and previous.total == len(scope)
                         and previous.status in ("blocked", "interrupted", "cancelled", "failed")):
+                    sources = xiamenair.query_sources(xiamenair.miniapp.selected())
                     for old in previous.detail or []:
                         key = (old.get("dpt"), old.get("arr"), old.get("flightDate"))
                         if key in scope and "queryId" in old:
                             from models import XiamenQuery
                             snapshot = db.get(XiamenQuery, old["queryId"])
-                            if snapshot and snapshot.mf_only == task.mf_only:
+                            if (snapshot and snapshot.source in sources and snapshot.mf_only == task.mf_only
+                                    and (snapshot.dpt, snapshot.arr, str(snapshot.flight_date)) == key):
                                 resumed[key] = old
                 total = len(routes) * len(dates)
                 log = db.get(XiamenTaskLog, log_id)
@@ -257,6 +293,7 @@ async def run_task(task_id, trigger, execution=None):
                     db.commit()
             for flight_date in dates:
                 for route in routes:
+                    await asyncio.sleep(0)  # Cache-only stretches must still allow stop requests.
                     if stop_requested(task_id):
                         raise xiamenair.CollectionStopped("已停止；已完成的数据保留", "cancelled")
                     prefix = f"{completed + 1}/{total} {route['dpt']}→{route['arr']} {flight_date}："
@@ -273,7 +310,8 @@ async def run_task(task_id, trigger, execution=None):
                         continue
                     try:
                         item_message = await collect_task_item(
-                            item, flight_date, mf_only, task_id, lo, hi, rest, lambda msg: progress(prefix + msg))
+                            item, flight_date, mf_only, task_id, lo, hi, rest, config['repeatCollection'],
+                            lambda msg: progress(prefix + msg), fresh_login=trigger in ("retry", "resume_log"))
                     except xiamenair.CollectionStopped as e:
                         item["error"] = str(e)
                         detail.append(item)
@@ -291,16 +329,12 @@ async def run_task(task_id, trigger, execution=None):
                 if skipped:
                     message = f"已处理 {completed}/{total} 条，成功 {completed - skipped} 条，网络中断跳过 {skipped} 条，获得 {offer_count} 条优惠（含复用缓存）"
                 else:
-                    message = f"完成 {completed}/{total} 次查询，获得 {offer_count} 条优惠（含复用缓存）"
+                    reused = sum(1 for item in detail if item.get("resumed") or item.get("cached"))
+                    message = f"完成 {completed}/{total} 项，其中复用 {reused} 项，合计 {offer_count} 条优惠"
     except xiamenair.CollectionStopped as e:
         status = "cancelled" if e.kind == "cancelled" else "blocked"
+        failure_kind = e.kind
         message = str(e)
-        if e.kind in ("session", "risk", "schema", "configuration", "browser"):
-            with SessionLocal() as db:
-                task = db.get(XiamenTask, task_id)
-                task.enabled = 0
-                db.commit()
-            message += "；任务已停用，处理后手动启用"
     except asyncio.CancelledError:
         status, message = "interrupted", "服务停止，任务已暂停；已完成的数据保留，请检查后重新启用"
         with SessionLocal() as db:
@@ -311,6 +345,7 @@ async def run_task(task_id, trigger, execution=None):
         raise
     except Exception as e:
         # 不打印外部请求头、Cookie、SQL 参数或原始响应。
+        failure_kind = "failed"
         status, message = "failed", "内部处理失败，任务已停止（" + type(e).__name__ + "）"
     finally:
         with SessionLocal() as db:
@@ -319,10 +354,20 @@ async def run_task(task_id, trigger, execution=None):
                 log.status, log.message, log.detail = status, message, list(detail)
                 log.completed, log.offer_count = completed, offer_count
                 log.finished_at = xiamenair.now_cn()
-            task = db.get(XiamenTask, task_id)
+            task = db.get(XiamenTask, task_id, with_for_update=True)
             if task:
+                retry = (failure_kind in ("login_retry", "network", "failed") and task.failure_retry_hours
+                         and not task.stop_requested and trigger != "retry")
+                if retry:
+                    task.retry_log_id = log_id
+                    task.next_run_at = log.finished_at + timedelta(hours=task.failure_retry_hours)
+                    log.message = f"{message}。将在 {task.next_run_at:%Y-%m-%d %H:%M} 从此记录自动续跑"
+                elif failure_kind in ("session", "risk", "schema", "configuration", "browser", "login_retry"):
+                    task.enabled = 0
+                    log.message = message + "；任务已停用，处理后手动启用"
                 task.status, task.stop_requested, task.last_status = "idle", 0, status
-                if trigger == "schedule" or not task.enabled:
+                if not retry and (trigger in ("schedule", "retry") or not task.enabled or
+                                  (task.next_run_at and task.next_run_at <= xiamenair.now_cn())):
                     task.next_run_at = next_time(task) if task.enabled else None
             db.commit()
 
@@ -333,7 +378,7 @@ async def loop():
         try:
             with SessionLocal() as db:
                 ids = [row[0] for row in db.query(XiamenTask.id).filter(
-                    XiamenTask.enabled == 1, XiamenTask.status == "idle",
+                    (XiamenTask.enabled == 1) | XiamenTask.retry_log_id.isnot(None), XiamenTask.status == "idle",
                     XiamenTask.next_run_at <= xiamenair.now_cn()).order_by(XiamenTask.next_run_at).all()]
             for task_id in ids:
                 enqueue(task_id, "schedule")

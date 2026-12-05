@@ -201,6 +201,81 @@ class GateTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DatabaseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_hourly_retry_reopens_login_and_resumes_original_dates(self):
+        tid = self.task(days_count=2, failure_retry_hours=3)
+        clock = Clock()
+        gate = service.RequestGate(clock=lambda: clock.now, sleep=clock.sleep, uniform=lambda a, b: a)
+        success = httpx.Response(200, json={"success": True, "code": 0, "result": {"odInfos": []}})
+        shopping = AsyncMock(side_effect=[success, httpx.Response(401, json={"code": 1001}), success])
+        login = AsyncMock(side_effect=[{"reasonKind": "confirmation_missing", "message": "未确认会员状态"},
+                                       {"success": True}])
+        start = service.now_cn().replace(hour=23, minute=30)
+        with patch.object(service, "now_cn", return_value=start) as now, patch.object(service, "gate", gate), \
+             patch("browser_client.enabled", return_value=True), patch("browser_client.shopping", shopping), \
+             patch("browser_client.call", login):
+            await scheduler.run_task(tid, "manual")
+            with self.sessions() as session:
+                old = session.query(XiamenTaskLog).one()
+                task = session.get(XiamenTask, tid)
+                due = task.next_run_at
+                self.assertEqual(due, old.finished_at + timedelta(hours=3), old.message)
+                self.assertEqual((task.retry_log_id, task.enabled, old.completed), (old.id, 0, 1))
+            self.assertFalse(scheduler.enqueue(tid, "schedule"))
+            now.return_value = due
+            self.assertTrue(scheduler.enqueue(tid, "schedule"))
+            self.assertFalse(scheduler.enqueue(tid, "schedule"))
+            await scheduler._jobs[tid]
+            login.assert_awaited_with("/login", {"manual": False, "freshPage": True})
+            self.assertEqual(shopping.await_count, 3)
+            self.assertEqual(shopping.await_args_list[1], shopping.await_args_list[2])
+            with self.sessions() as session:
+                result = session.query(XiamenTaskLog).filter_by(trigger_type="retry").one()
+                self.assertEqual((result.status, result.completed), ("success", 2))
+                self.assertTrue(result.detail[0]["resumed"])
+                self.assertIsNone(session.get(XiamenTask, tid).next_run_at)
+
+    async def test_disable_or_cancel_pending_retry(self):
+        for hours in (0, 4):
+            tid = self.task(failure_retry_hours=hours)
+            with patch.object(service, "collect", AsyncMock(side_effect=service.CollectionStopped("断开", "network"))):
+                await scheduler.run_task(tid, "manual")
+            if hours:
+                url = f"/api/xiamenair/tasks/{tid}/failure-retry"
+                response = self.client.put(url, json={"hours": 5})
+                self.assertEqual(response.status_code, 200)
+                with self.sessions() as session:
+                    task = session.get(XiamenTask, tid)
+                    log = session.get(XiamenTaskLog, task.retry_log_id)
+                    self.assertEqual(task.next_run_at, log.finished_at + timedelta(hours=5))
+                self.assertTrue(self.client.post(f"/api/xiamenair/tasks/{tid}/stop").json()["success"])
+            with self.sessions() as session:
+                task = session.get(XiamenTask, tid)
+                self.assertIsNone(task.retry_log_id)
+                self.assertIsNone(task.next_run_at)
+
+    async def test_verified_member_but_query_requires_auth_again_retries_once(self):
+        tid = self.task(days_count=1, failure_retry_hours=2)
+        clock = Clock()
+        gate = service.RequestGate(clock=lambda: clock.now, sleep=clock.sleep, uniform=lambda a, b: a)
+        shopping = AsyncMock(return_value=httpx.Response(401, json={"code": 1001}))
+        login = AsyncMock(return_value={"success": True})
+        with patch.object(service, "gate", gate), patch("browser_client.enabled", return_value=True), \
+             patch("browser_client.shopping", shopping), patch("browser_client.call", login):
+            await scheduler.run_task(tid, "manual")
+            with self.sessions() as session:
+                first = session.query(XiamenTaskLog).one()
+                self.assertIn("会员登录已验证成功", first.message)
+                due = session.get(XiamenTask, tid).next_run_at
+                self.assertEqual(due, first.finished_at + timedelta(hours=2))
+            with patch.object(service, "now_cn", return_value=due):
+                self.assertTrue(scheduler.enqueue(tid, "schedule"))
+                await scheduler._jobs[tid]
+            with self.sessions() as session:
+                task = session.get(XiamenTask, tid)
+                self.assertEqual(task.last_status, "blocked")
+                self.assertIsNone(task.retry_log_id)
+                self.assertIsNone(task.next_run_at)
+
     async def test_desktop_rejects_sms_after_switching_browsers(self):
         with patch('local_browser.config', return_value={'mode': 'server'}), \
              patch('browser_client.call', AsyncMock()) as worker:
@@ -600,6 +675,42 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('secret-cookie',result);self.assertNotIn('secret-uds',result)
         with self.sessions() as s:
             self.assertEqual(s.query(XiamenQuery).count(),1);self.assertEqual(s.query(XiamenOffer).count(),2)
+
+    async def test_rolling_task_reuses_29_days_until_repeat_collection_enabled(self):
+        body = {"name": "rolling", "routeIds": [1], "daysCount": 30}
+        url = '/api/xiamenair/tasks'
+        task = self.client.post(url, json=body).json()['data']
+        self.assertFalse(task['repeatCollection'])
+        tid = task['id']
+        yesterday = service.now_cn() - timedelta(days=1)
+        with self.sessions() as session:
+            dates = scheduler.task_dates(session.get(XiamenTask, tid))
+            def snapshot(day, **changes):
+                values = dict(dpt="SHA", arr="MEL", flight_date=day, mf_only=1, source="task",
+                              row_count=0, created_at=yesterday)
+                session.add(XiamenQuery(**{**values, **changes}))
+            for day in dates[:-1]:
+                snapshot(day)
+            snapshot(dates[-1], source="mini_task")
+            snapshot(dates[-1], mf_only=0)
+            snapshot(dates[-1], created_at=yesterday - timedelta(days=30))
+            session.commit()
+        service.write_setting(service.SESSION_KEY, {'cookie':'test','uds':'test'})
+        gate = service.RequestGate()
+        gate.send = AsyncMock(return_value={"success": True, "code": 0, "result": {"odInfos": []}})
+        with patch.object(service, "gate", gate):
+            await scheduler.run_task(tid, "schedule")
+            self.assertEqual(gate.send.await_count, 1)
+            with self.sessions() as session:
+                log = session.query(XiamenTaskLog).one()
+                self.assertEqual((log.completed, log.status), (30, 'success'))
+                self.assertEqual(sum(d.get('reuse') == 'history' for d in log.detail), 29)
+                self.assertFalse(log.detail[-1]['cached'])
+                self.assertEqual(log.detail[0]['capturedAt'], yesterday.isoformat())
+            self.assertEqual(self.client.put(f'{url}/{tid}', json=dict(body, repeatCollection=True)).status_code, 200)
+            self.assertEqual(self.client.put(f'{url}/{tid}', json=body).status_code, 200)
+            await scheduler.run_task(tid, "schedule")
+            self.assertEqual(gate.send.await_count, 31)
     async def test_empty_latest_query_hides_stale_offers(self):
         with self.sessions() as s:
             q=XiamenQuery(dpt='SHA',arr='MEL',flight_date=date(2026,11,25),source='manual');s.add(q);s.flush()

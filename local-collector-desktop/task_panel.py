@@ -1,6 +1,6 @@
 """Operate existing Xiamen tasks using the desktop administrator session."""
 from PyQt5.QtCore import QTimer
-from PyQt5.QtWidgets import QComboBox, QFormLayout, QHBoxLayout, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import QComboBox, QFormLayout, QHBoxLayout, QSpinBox, QVBoxLayout, QWidget
 
 from management import ROOT, label, make_button, request
 
@@ -37,6 +37,7 @@ class TaskPanel(QWidget):
         buttons = QHBoxLayout()
         self.run = make_button("执行 / 续跑", lambda: self.action("run"), buttons)
         self.stop = make_button("停止任务", lambda: self.action("stop"), buttons)
+        self.retry = make_button("设置失败重试", self.configure_retry, buttons)
         self.reload = make_button("刷新", self.refresh, buttons)
         layout.addLayout(buttons)
         self.notice = label()
@@ -57,11 +58,14 @@ class TaskPanel(QWidget):
             self.progress.clear()
             self.notice.clear()
         ready = bool(self.management.token) and not self.management.pending
-        status = self.tasks.get(self.selector.currentData(), {}).get("status")
+        row = self.tasks.get(self.selector.currentData(), {})
+        status = row.get("status")
         self.selector.setEnabled(ready and bool(self.tasks))
         self.reload.setEnabled(ready)
         self.run.setEnabled(ready and bool(status) and status not in ("queued", "running", "stopping"))
-        self.stop.setEnabled(ready and status in ("queued", "running"))
+        self.stop.setEnabled(ready and (status in ("queued", "running") or bool(row.get("retryLogId"))))
+        self.stop.setText("取消重试" if row.get("retryLogId") else "停止任务")
+        self.retry.setEnabled(ready and "failureRetryHours" in row)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -105,6 +109,8 @@ class TaskPanel(QWidget):
             self.selector.blockSignals(False)
         status = selected["status"] if selected else ""
         self.state.setText(STATUS.get(status, status) if selected else "暂无任务")
+        if selected and selected.get("retryLogId"):
+            self.state.setText("等待重试　" + selected["nextRunAt"].replace("T", " "))
         if log:
             self.progress.setText(
                 f"{STATUS.get(log['status'], log['status'])}　{log['completed']}/{log['total']}　"
@@ -118,6 +124,22 @@ class TaskPanel(QWidget):
     def failed(self, message):
         self.notice.setText(message)
         if self.isVisible() and self.management.token:
+            self.timer.start(5000)
+
+    def configure_retry(self):
+        self.timer.stop()
+        task_id = self.selector.currentData()
+        row = self.tasks.get(task_id, {})
+        dialog, form = self.management.form("失败后重试")
+        wait_hours = QSpinBox()
+        wait_hours.setRange(0, 720)
+        wait_hours.setValue(row.get("failureRetryHours", 2))
+        form.addRow("多少小时后续跑一次（0 关闭）", wait_hours)
+        if self.management.accept_form(dialog, form):
+            hours = wait_hours.value()
+            self.management.submit(lambda c: request(c, "PUT", f"{ROOT}/tasks/{task_id}/failure-retry", {"hours": hours}),
+                                   lambda result: self.refresh(), on_error=self.failed)
+        else:
             self.timer.start(5000)
 
     def action(self, action):

@@ -75,6 +75,7 @@ async function refreshBrowser(syncForm = true) {
     const data = (await apiXiamenBrowser()).data
     if (data.sms?.challengeId !== browser.value.sms?.challengeId) smsCode.value = ''
     browser.value = data
+    if (loginResultType.value === 'success' && data.login?.status && data.login.status !== 'verified') loginMessage.value = ''
     if (syncForm) loginForm.enabled = !!browser.value.autoLogin?.enabled
   } catch (e) { if (syncForm) ElMessage.error(e.message) }
   finally { refreshing = false }
@@ -123,7 +124,7 @@ async function save() {
         <p v-if="state.busy" class="hint">登录将暂停正在执行及排队的厦航任务，保留进度，等待当前请求结束后操作浏览器。登录完成后自行恢复任务。</p>
         <el-alert v-if="queryAvailable" title="最近一次官网查询成功，可继续采集" type="success" :closable="false" show-icon />
         <el-alert v-else-if="loginMessage || browser.login?.message" :title="'最近登录操作：' + (loginMessage || browser.login.message)" :type="loginMessage ? loginResultType : browser.login?.status === 'failed' ? 'warning' : browser.login?.status === 'verified' ? 'success' : 'info'" :closable="false" show-icon />
-        <p class="hint">登录和采集分别操作；登录不查询航班、不增加采集次数、不自动启动任务。登录状态表示最近一次验证结果。</p>
+        <p class="hint"><template v-if="browser.login?.verifiedAt">最近验证成功于 {{ new Date(browser.login.verifiedAt * 1000).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) }}（北京时间）。</template>任务日志记录当次执行的结果。手动登录成功后，可从暂停的记录继续。</p>
       </div>
       <p class="hint">图形验证请进入登录维护，在{{ endpoint === 'local' ? '本机' : '远程' }}浏览器完成。</p>
       <p v-if="isAdmin()">浏览器：{{ !browser.available ? '未连接' : browser.busy ? '正在采集' : browser.maintenance ? '登录维护中' : '已交还采集' }}</p>
@@ -188,7 +189,7 @@ async function save() {
       <li>单成人现金报价，只保存明确标注“限时优惠”的整程产品；不把舱位价差当优惠金额。</li>
       <li>任务请求间隔可设为 0 至 3600 秒，默认 30–60 秒，首次查询也按此设置执行。厦航任务和手动查询共用同一队列。</li>
       <li>任务默认每 10 次请求休息 3–5 分钟，可在编辑任务时调整次数、时长或关闭额外休息。触发时按休息和普通请求间隔中较长的时间等待。每日计数包含失败的请求。</li>
-      <li>同航线、同日期、同承运筛选的成功结果在 10 分钟内复用，减少重复请求。</li>
+      <li>单次手动查询复用近 10 分钟的结果。任务默认复用近 30 天同渠道、同航线、同航班日期和承运筛选的成功结果，可在编辑任务时开启「重复采集」。</li>
       <li>限流或验证要求触发至少 1 小时冷却，并尊重服务器要求的更长等待；会话失效停止采集，更新后手动恢复任务。</li>
       <li>网络或接口错误停止当次任务，冷却 15 分钟；无自动连续重试。这些措施降低请求频率，不能保证不会触发风控。</li>
     </ul>

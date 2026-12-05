@@ -444,9 +444,10 @@ async def watch_login_click(page, button):
             pass  # Navigation or a closed tab already discarded the listener.
 
 
-async def perform_login(page, account, password, sms_code=None, *, consent=False, refresh_form=False):
+async def perform_login(page, account, password, sms_code=None, *, consent=False, refresh_form=False, fresh_page=False):
     global login_state
     submitted = False
+    retry_page = None
     def fail(kind, message):
         global login_state
         login_state = {"status": "sms_required" if kind == "sms_required" else "failed",
@@ -464,13 +465,16 @@ async def perform_login(page, account, password, sms_code=None, *, consent=False
                     for candidate in official:
                         issue = await visible_login_issue(candidate)
                         if issue and (issue[0] in ("sms_required", "sms_invalid", "captcha", "restricted")
-                                      or (refresh_form and issue[0] == "credentials")):
+                                      or ((refresh_form or fresh_page) and issue[0] == "credentials")):
                             return fail(*issue)
                     for candidate in official:
                         if await candidate.locator(ACCOUNT_SELECTOR).count() == 1:
                             page = candidate
                             break
                     issue = await visible_login_issue(page)
+                if fresh_page:
+                    retry_page = await page.context.new_page()
+                    page, issue = retry_page, None
             elif not await has_sms_challenge(page):
                 return fail("manual", "短信验证页面已变化，请刷新登录状态")
             async with member_verified(page) as verified:
@@ -557,9 +561,17 @@ async def perform_login(page, account, password, sms_code=None, *, consent=False
                 any(code in str(exc) for code in TRANSIENT_NETWORK_ERRORS)):
             return fail("transient_before_submit", "登录页面加载或操作超时，本次未提交登录")
         return fail("manual", "登录表单操作失败，本次未提交，请检查官网页面")
+    finally:
+        # Leave an interactive challenge open for the operator.
+        if retry_page is not None and (login_state.get("status") == "logging_in"
+                                       or login_state.get("kind") in RETRYABLE_LOGIN_FAILURES):
+            try:
+                await retry_page.close()
+            except Exception:
+                pass
 
 
-async def login_once(manual=False):
+async def login_once(manual=False, fresh_page=False):
     global maintenance, operator_maintenance, last_error, login_state, query_state
     if lock.locked():
         raise HTTPException(409, "请等待当前操作结束")
@@ -573,7 +585,11 @@ async def login_once(manual=False):
             if not manual and maintenance and operator_maintenance:
                 return failed_login("maintenance", "浏览器处于人工维护模式，请完成后交还采集")
             legacy_uncertain = value.get("needsAttention") and not value.get("loginFailureKind")
-            if value.get("needsAttention") and not manual and not legacy_uncertain:
+            if (value.get("loginFailureKind") == "manual" and value.get("loginFailureMessage") ==
+                    "仍未收到官网会员状态确认，请在浏览器检查后手动登录"):
+                value["loginFailureKind"] = "confirmation_missing"
+            retry_confirmation = fresh_page and value.get("loginFailureKind") == "confirmation_missing"
+            if value.get("needsAttention") and not manual and not legacy_uncertain and not retry_confirmation:
                 return failed_login(value.get("loginFailureKind", "manual"),
                                     value.get("loginFailureMessage", "上次自动登录未成功，请在连接设置检查后手动测试"))
             delay = (max(0, math.ceil(value.get("lastAttempt", 0) + MANUAL_LOGIN_INTERVAL - time.time()))
@@ -582,7 +598,7 @@ async def login_once(manual=False):
                 return failed_login("cooldown", f"登录尝试间隔不足，{delay} 秒后可重试", None if manual else delay)
             if context is None or not context.pages:
                 return failed_login("unavailable", "浏览器尚未就绪")
-            verify_only = not manual and (legacy_uncertain or value.get("loginFailureKind") == "unconfirmed_after_submit")
+            verify_only = not manual and not fresh_page and (legacy_uncertain or value.get("loginFailureKind") == "unconfirmed_after_submit")
             refresh_form = not manual and value.get("loginFailureKind") == "transient_before_submit"
             value.update(lastAttempt=time.time(), needsAttention=True, loginFailureKind="interrupted",
                          loginFailureMessage="上次登录操作未正常结束，请检查后手动登录")
@@ -595,7 +611,7 @@ async def login_once(manual=False):
                 ok = await verify_existing_login(page)
             else:
                 ok = await perform_login(page, value["account"], value["password"],
-                                         consent=value["consent"], refresh_form=refresh_form)
+                                         consent=value["consent"], refresh_form=refresh_form, fresh_page=fresh_page or refresh_form)
             if ok:
                 clear_login_failure(value)
                 message = "最近一次官网登录验证成功"
@@ -606,9 +622,12 @@ async def login_once(manual=False):
                 maintenance, operator_maintenance, last_error = False, False, ""
                 login_state = {"status": "verified", "message": message, "verifiedAt": int(time.time())}
                 return {"success": True, "message": login_state["message"]}
+            if verify_only:
+                login_state = {"status": "failed", "kind": "unconfirmed_after_submit",
+                               "message": "未收到官网会员状态确认"}
             kind, last_error = await classify_login_failure(page)
             if verify_only and kind in RETRYABLE_LOGIN_FAILURES:
-                kind, last_error = "manual", "仍未收到官网会员状态确认，请在浏览器检查后手动登录"
+                kind, last_error = "confirmation_missing", "新页面复核未收到官网会员状态确认"
             retryable = kind in RETRYABLE_LOGIN_FAILURES
             value.update(needsAttention=not retryable, loginFailureKind=kind, loginFailureMessage=last_error)
             store_credentials(value)
@@ -721,11 +740,12 @@ async def submit_sms(body: SmsRequest):
 
 class LoginRequest(BaseModel):
     manual: bool = False
+    freshPage: bool = False
 
 
 @app.post("/login")
 async def login(body: LoginRequest):
-    return await login_once(body.manual)
+    return await login_once(body.manual, fresh_page=body.freshPage)
 
 
 async def restore_windows():

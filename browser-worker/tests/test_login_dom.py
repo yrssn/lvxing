@@ -78,6 +78,15 @@ class LoginDomTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.member_calls,0)
         self.assertEqual(len(self.ctx.pages),2)
 
+    async def test_delayed_login_submits_in_a_new_tab_in_the_same_context(self):
+        await self.page.goto(worker.LOGIN_URL)
+        with patch.object(worker, "context", self.ctx), patch.object(worker, "login_state", {"status": "logging_in"}):
+            self.assertTrue(await worker.perform_login(self.page, "local", "test", consent=True, fresh_page=True))
+        self.assertEqual(await self.page.evaluate("window.attempts"), 0)
+        self.assertEqual(self.login_gets, 2)
+        self.assertEqual(self.member_calls, 1)
+        self.assertEqual(self.ctx.pages, [self.page])
+
     async def submit_with_handler(self, handler):
         self.form = FORM + f"""<script>
             document.querySelector('#member button').onclick = async () => {{

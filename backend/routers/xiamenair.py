@@ -57,6 +57,8 @@ class TaskIn(BaseModel):
     minDelaySec: int = Field(default=30, ge=0, le=3600)
     maxDelaySec: int = Field(default=60, ge=0, le=3600)
     restEvery: int = Field(default=10, ge=0, le=2147483647, strict=True)
+    repeatCollection: bool = False
+    failureRetryHours: int = Field(default=2, ge=0, le=720, strict=True)
     restMinSeconds: int = Field(default=180, ge=0, le=2147483647, strict=True)
     restMaxSeconds: int = Field(default=300, ge=0, le=2147483647, strict=True)
     mfOnly: bool = True
@@ -204,6 +206,8 @@ def serialize_task(t):
             "intervalDays": t.interval_days, "timeOfDay": t.time_of_day.strftime("%H:%M"),
             "minDelaySec": t.min_delay_sec, "maxDelaySec": t.max_delay_sec, "mfOnly": bool(t.mf_only),
             "restEvery": t.rest_every, "restMinSeconds": t.rest_min_seconds, "restMaxSeconds": t.rest_max_seconds,
+            "repeatCollection": bool(t.repeat_collection),
+            "failureRetryHours": t.failure_retry_hours, "retryLogId": t.retry_log_id,
             "enabled": bool(t.enabled), "status": t.status, "lastStatus": t.last_status,
             "nextRunAt": t.next_run_at.isoformat() if t.next_run_at else None,
             "lastRunAt": t.last_run_at.isoformat() if t.last_run_at else None}
@@ -259,8 +263,41 @@ def apply_task(db, task, body):
     task.interval_days, task.time_of_day = body.intervalDays, tod
     task.min_delay_sec, task.max_delay_sec = body.minDelaySec, body.maxDelaySec
     task.rest_every, task.rest_min_seconds, task.rest_max_seconds = rest_every, rest_min, rest_max
+    if task.id is None or "repeatCollection" in body.model_fields_set:
+        task.repeat_collection = int(body.repeatCollection)
+    if task.enabled and not body.enabled:
+        task.retry_log_id = None
     task.mf_only, task.enabled = int(body.mfOnly), int(body.enabled)
+    if task.id is None or "failureRetryHours" in body.model_fields_set:
+        task.failure_retry_hours = body.failureRetryHours
+    update_run_time(db, task)
+
+
+def update_run_time(db, task):
+    if task.retry_log_id and task.failure_retry_hours:
+        log = db.get(XiamenTaskLog, task.retry_log_id)
+        if log and log.finished_at:
+            task.next_run_at = log.finished_at + timedelta(hours=task.failure_retry_hours)
+            return
+    task.retry_log_id = None
     task.next_run_at = scheduler.next_time(task) if task.enabled else None
+
+
+class FailureRetryIn(BaseModel):
+    hours: int = Field(ge=0, le=720, strict=True)
+
+
+@router.put("/tasks/{task_id}/failure-retry")
+def configure_failure_retry(task_id: int, body: FailureRetryIn, user: User = Depends(auth.get_current_user)):
+    with SessionLocal() as db:
+        task = db.get(XiamenTask, task_id, with_for_update=True)
+        if not task:
+            raise HTTPException(404, "任务不存在")
+        task.failure_retry_hours = body.hours
+        if task.retry_log_id:
+            update_run_time(db, task)
+        db.commit()
+        return {"success": True, "message": "失败重试设置已保存"}
 
 
 @router.get("/tasks")
@@ -305,11 +342,14 @@ async def run_task(task_id: int, user: User = Depends(auth.get_current_user)):
 @router.post("/tasks/{task_id}/stop")
 def stop_task(task_id: int, user: User = Depends(auth.get_current_user)):
     with SessionLocal() as db:
-        t = db.get(XiamenTask, task_id)
+        t = db.get(XiamenTask, task_id, with_for_update=True)
         if not t:
             raise HTTPException(404, "任务不存在")
         if t.status in scheduler.ACTIVE:
             t.stop_requested, t.status = 1, "stopping"
+        if t.retry_log_id:
+            t.retry_log_id = None
+            t.next_run_at = scheduler.next_time(t) if t.enabled else None
         db.commit()
         return {"success": True, "message": "停止请求已提交，当前在途请求完成后不再发送新请求"}
 
@@ -321,11 +361,14 @@ class ToggleIn(BaseModel):
 @router.post("/tasks/{task_id}/toggle")
 def toggle_task(task_id: int, body: ToggleIn, user: User = Depends(auth.get_current_user)):
     with SessionLocal() as db:
-        t = db.get(XiamenTask, task_id)
+        t = db.get(XiamenTask, task_id, with_for_update=True)
         if not t:
             raise HTTPException(404, "任务不存在")
         t.enabled = int(body.enabled)
-        t.next_run_at = scheduler.next_time(t) if body.enabled else None
+        if not body.enabled:
+            t.retry_log_id = None
+        if not t.retry_log_id:
+            t.next_run_at = scheduler.next_time(t) if body.enabled else None
         if not body.enabled and t.status in scheduler.ACTIVE:
             t.stop_requested, t.status = 1, "stopping"
         db.commit()
@@ -356,7 +399,7 @@ async def restart_task(task_id: int, user: User = Depends(auth.get_current_user)
                     raise HTTPException(404, "任务不存在")
             if not scheduler.enqueue(task_id, "restart", controlled=True):
                 raise HTTPException(409, "任务正在执行，请稍后再试")
-            return {"success": True, "message": "已从头重新排队执行，历史报价保留；有效缓存仍可复用"}
+            return {"success": True, "message": "已从头重新排队执行，将按任务的重复采集设置处理"}
     except service.CollectionStopped as exc:
         raise HTTPException(409, str(exc)) from None
 
@@ -409,6 +452,9 @@ def delete_task_log(task_id: int, log_id: int, user: User = Depends(auth.get_cur
         task = db.get(XiamenTask, task_id)
         if log.status in scheduler.ACTIVE or (task and task.status in scheduler.ACTIVE):
             raise HTTPException(409, "请先停止此任务，再删除日志")
+        if task and task.retry_log_id == log_id:
+            task.retry_log_id = None
+            task.next_run_at = scheduler.next_time(task) if task.enabled else None
         db.delete(log)
         db.query(AppSetting).filter_by(setting_key=scheduler.scope_key(log_id)).delete()
         db.commit()

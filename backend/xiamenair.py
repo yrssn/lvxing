@@ -247,13 +247,21 @@ async def save_session(cookie, uds):
         gate.save(state)  # 更新会话不清空当天计数或风控冷却
 
 
-def query_result(query, rows, cached=False):
-    return {"queryId": query.id, "rowCount": len(rows), "rows": rows, "cached": cached,
-            "capturedAt": query.created_at.isoformat(), "message": "命中近 10 分钟采集结果，未发送新请求" if cached else (f"已保存 {len(rows)} 条限时优惠" if rows else "查询成功，未发现符合条件的限时优惠")}
+def query_sources(use_miniapp):
+    return ("mini_task", "mini_man") if use_miniapp else ("task", "manual")
+
+
+def query_result(query, rows, reuse=None):
+    message = f"已保存 {len(rows)} 条限时优惠" if rows else "查询成功，未发现符合条件的限时优惠"
+    if reuse:
+        message = "复用近 30 天采集结果" if reuse == "history" else "命中近 10 分钟采集结果"
+    return {"queryId": query.id, "rowCount": len(rows), "rows": rows, "cached": bool(reuse),
+            "reuse": reuse, "capturedAt": query.created_at.isoformat(), "message": message}
 
 
 async def collect(origin, destination, flight_date, mf_only=True, task_id=None,
-                  min_delay=30, max_delay=60, stopped=None, progress=None, manual=False, rest=RequestRest()):
+                  min_delay=30, max_delay=60, stopped=None, progress=None, manual=False, rest=RequestRest(),
+                  repeat_collection=False, fresh_login=False):
     from db import SessionLocal
     if manual and gate.lock.locked():
         raise CollectionStopped("厦航已有查询正在等待或执行，请稍后查看任务进度", "busy")
@@ -261,14 +269,17 @@ async def collect(origin, destination, flight_date, mf_only=True, task_id=None,
         if stopped and stopped():
             raise CollectionStopped("已停止；已完成的数据保留", "cancelled")
         use_miniapp = miniapp.selected()
-        with SessionLocal() as db:
-            recent = db.query(XiamenQuery).filter_by(dpt=origin, arr=destination, flight_date=flight_date,
-                                                    mf_only=int(mf_only)).filter(
-                XiamenQuery.source.in_(("mini_task", "mini_man") if use_miniapp else ("task", "manual"))
-            ).order_by(XiamenQuery.id.desc()).first()
-            if recent and recent.created_at >= now_cn() - timedelta(minutes=10):
-                rows = [r.payload for r in db.query(XiamenOffer).filter_by(query_id=recent.id).all()]
-                return query_result(recent, rows, True)
+        if task_id is None or not repeat_collection:
+            window = timedelta(minutes=10) if task_id is None else timedelta(days=30)
+            with SessionLocal() as db:
+                recent = db.query(XiamenQuery).filter_by(dpt=origin, arr=destination, flight_date=flight_date,
+                                                        mf_only=int(mf_only)).filter(
+                    XiamenQuery.source.in_(query_sources(use_miniapp)),
+                    XiamenQuery.created_at >= now_cn() - window,
+                ).order_by(XiamenQuery.created_at.desc(), XiamenQuery.id.desc()).first()
+                if recent:
+                    rows = [r.payload for r in db.query(XiamenOffer).filter_by(query_id=recent.id).all()]
+                    return query_result(recent, rows, "history" if task_id is not None else "cache")
         session = read_setting(SESSION_KEY)
         if use_miniapp and not miniapp.configured():
             raise CollectionStopped("请先保存小程序采集凭据", "session")
@@ -297,7 +308,8 @@ async def collect(origin, destination, flight_date, mf_only=True, task_id=None,
             state = gate.state()
             resuming_login = (task_id is not None and state.get("blocked") and state.get("errorKind") == "session"
                               and (state.get("loginRetryEndpoint") == endpoint or
-                                   str(exc) == "上次自动登录未成功，请在连接设置检查后手动测试"))
+                                   str(exc) in ("上次自动登录未成功，请在连接设置检查后手动测试",
+                                                "仍未收到官网会员状态确认，请在浏览器检查后手动登录")))
             if not resuming_login and not str(exc).startswith("厦航要求重新认证"):
                 raise
             if state.get("cooldownUntil", 0) > gate.clock():
@@ -307,9 +319,12 @@ async def collect(origin, destination, flight_date, mf_only=True, task_id=None,
             if progress:
                 progress("正在恢复厦航登录，验证成功后继续当前查询")
             try:
-                login = await browser_client.call("/login", {"manual": False})
+                options = {"manual": False}
+                if fresh_login:
+                    options["freshPage"] = True
+                login = await browser_client.call("/login", options)
             except Exception:
-                login = {"success": False, "message": "自动登录服务不可用，请进入连接设置检查"}
+                login = {"success": False, "reasonKind": "unavailable", "message": "自动登录服务暂时不可用"}
             if not login.get("success"):
                 message = login.get("message", "自动登录未成功，请进入连接设置检查")
                 delay, reason = login.get("retryAfter"), login.get("reasonKind")
@@ -319,6 +334,9 @@ async def collect(origin, destination, flight_date, mf_only=True, task_id=None,
                     if task_id is not None:
                         raise LoginRetry(message, delay, reason) from None
                     raise CollectionStopped(message, "session") from None
+                if reason in ("confirmation_missing", "unavailable") or message == "上次自动登录未成功，请在连接设置检查后手动测试":
+                    gate.fail(gate.state(), "session", message, login_endpoint=endpoint)
+                    raise CollectionStopped(message, "login_retry") from None
                 gate.fail(gate.state(), "session", message)
                 raise CollectionStopped(message, "session") from None
             state = gate.state()
@@ -329,6 +347,10 @@ async def collect(origin, destination, flight_date, mf_only=True, task_id=None,
             try:
                 data = await gate.send(operation, min_delay, max_delay, stopped, progress, rest)
             except CollectionStopped as retry_error:
+                if retry_error.kind == "session" and str(retry_error).startswith("厦航要求重新认证"):
+                    message = "会员登录已验证成功，但当前航班查询仍要求重新认证"
+                    gate.fail(gate.state(), "session", message, login_endpoint=endpoint)
+                    raise CollectionStopped(message, "login_retry") from None
                 if retry_error.kind == "session":
                     gate.fail(gate.state(), "session", str(retry_error))
                 raise

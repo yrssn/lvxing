@@ -50,6 +50,8 @@
 
 ## 交付与运行数据
 
+在「采集任务」选中任务，点「设置失败重试」，输入等待小时数。默认 2 小时，填 0 关闭。等待期间可点「取消重试」。到点后由服务器按原执行记录续跑，需要重登时在当前采集端的新标签页尝试。
+
 本次带登录重试、SSH 连接和任务操作的交付文件是 `dist/login-retry/XiamenLocalCollector.exe`，可与本说明一同分发。单文件程序自带 Python、PyQt5、Paramiko、HTTP 客户端及 Playwright 驱动。接收方安装 Chrome 或 Edge 并能访问比价系统后即可启动。本机执行基于 Python / Playwright，任务调度、报价解析和数据入库由服务器完成。
 
 独立放置 exe 时，配置和浏览器登录数据默认保存在当前 Windows 用户的 `%LOCALAPPDATA%\LvxingLocalBrowser`。在原项目目录内启动 exe 且有旧的 `browser-worker/.local-browser/` 时，助手会复用该目录。源码启动也使用项目的该目录。单独分发 exe 即可，配对密钥和个人登录数据应保留在各自电脑。
