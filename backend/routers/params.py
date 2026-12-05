@@ -5,8 +5,8 @@ from pydantic import BaseModel
 from sqlalchemy import func
 import re
 
-import auth
-from db import SessionLocal
+from core import auth
+from core.db import SessionLocal
 from models import QueryParam, TaskParam, User
 
 router = APIRouter(prefix="/api/params", tags=["params"])

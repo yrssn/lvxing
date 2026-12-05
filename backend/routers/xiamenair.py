@@ -9,10 +9,10 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field, SecretStr
 from sqlalchemy import func
 
-import auth
-import xiamenair as service
-import xiamen_scheduler as scheduler
-from db import SessionLocal
+from core import auth
+from services.xiamenair import collector as service
+from schedulers import xiamenair as scheduler
+from core.db import SessionLocal
 from models import AppSetting, QueryParam, User, XiamenOffer, XiamenQuery, XiamenTask, XiamenTaskLog
 
 router = APIRouter(prefix="/api/xiamenair", tags=["xiamenair"])
@@ -477,7 +477,7 @@ async def check_browser_endpoint(x_xiamen_endpoint: str | None = Header(default=
                                  user: User = Depends(auth.require_admin)):
     """Desktop operations bind to the displayed browser when another admin switches."""
     if x_xiamen_endpoint is not None:
-        import local_browser
+        from services.xiamenair import local_browser
         if (x_xiamen_endpoint not in ("server", "local")
                 or local_browser.config().get("mode", "server") != x_xiamen_endpoint):
             raise HTTPException(409, "当前采集端已切换，请刷新后再操作")
@@ -485,13 +485,13 @@ async def check_browser_endpoint(x_xiamen_endpoint: str | None = Header(default=
 
 @router.get("/browser", dependencies=[Depends(check_browser_endpoint)])
 async def browser_status(user: User = Depends(auth.require_admin)):
-    import browser_client
+    from services.xiamenair import browser_client
     if not browser_client.enabled():
         return {"success": True, "data": {"enabled": False}}
     try:
         return {"success": True, "data": dict(await browser_client.call("/status"), enabled=True)}
     except Exception:
-        import local_browser
+        from services.xiamenair import local_browser
         return {"success": True, "data": {"enabled": True, "available": False,
                 "lastError": "本地采集端无法连接，请检查本机采集程序" if local_browser.selected() else "浏览器服务无法连接，请检查容器状态"}}
 
@@ -510,7 +510,7 @@ class AutoLoginConfig(BaseModel):
 
 @router.post("/browser/login/config", dependencies=[Depends(check_browser_endpoint)])
 async def auto_login_config(body: AutoLoginConfig, user: User = Depends(auth.require_admin)):
-    import browser_client
+    from services.xiamenair import browser_client
     if not browser_client.enabled():
         raise HTTPException(400, "服务器未启用浏览器模式")
     if service.gate.lock.locked():
@@ -537,7 +537,7 @@ async def auto_login_test(body: AutoLoginConfig | None = None, user: User = Depe
 
 
 async def manual_login(body):
-    import browser_client
+    from services.xiamenair import browser_client
     if not browser_client.enabled():
         raise HTTPException(400, "服务器未启用浏览器模式")
     # An explicit login action takes over the shared browser after the in-flight
@@ -575,7 +575,7 @@ class SmsLoginIn(BaseModel):
 
 @router.post("/browser/login/sms", dependencies=[Depends(check_browser_endpoint)])
 async def sms_login(body: SmsLoginIn, user: User = Depends(auth.require_admin)):
-    import browser_client
+    from services.xiamenair import browser_client
     code = body.code.get_secret_value().strip()
     if not re.fullmatch(r"[0-9]{4,8}", code):
         raise HTTPException(400, "请输入 4–8 位数字短信验证码")
@@ -598,7 +598,7 @@ async def sms_login(body: SmsLoginIn, user: User = Depends(auth.require_admin)):
 
 @router.post("/browser/window/reset", dependencies=[Depends(check_browser_endpoint)])
 async def reset_browser_window(user: User = Depends(auth.require_admin)):
-    import browser_client
+    from services.xiamenair import browser_client
     if not browser_client.enabled():
         raise HTTPException(400, "服务器未启用浏览器模式")
     if service.gate.lock.locked():
@@ -614,7 +614,7 @@ async def reset_browser_window(user: User = Depends(auth.require_admin)):
 @router.post("/recover")
 async def recover(user: User = Depends(auth.require_admin)):
     """Explicit operator recovery; do not launch tasks or reset counters."""
-    import browser_client
+    from services.xiamenair import browser_client
     if service.gate.lock.locked():
         raise HTTPException(409, "请先停止任务并等待当前查询结束，再恢复")
     async with service.gate.lock:
@@ -641,7 +641,7 @@ async def recover(user: User = Depends(auth.require_admin)):
 
 @router.post("/browser/mode", dependencies=[Depends(check_browser_endpoint)])
 async def browser_mode(body: BrowserModeIn, user: User = Depends(auth.require_admin)):
-    import browser_client
+    from services.xiamenair import browser_client
     if not browser_client.enabled():
         raise HTTPException(400, "服务器未启用浏览器模式")
     if service.gate.lock.locked():

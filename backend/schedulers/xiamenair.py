@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 
 from models import AppSetting, XiamenQuery, XiamenTask, XiamenTaskLog
-import xiamenair
+from services.xiamenair import collector as xiamenair
 
 _loop_task = None
 _jobs = {}
@@ -37,7 +37,7 @@ def task_dates(task, today=None):
 
 
 def stop_requested(task_id):
-    from db import SessionLocal
+    from core.db import SessionLocal
     with SessionLocal() as db:
         task = db.get(XiamenTask, task_id)
         return not task or bool(task.stop_requested)
@@ -89,7 +89,7 @@ def selected_execution(db, task, log, action):
 
 
 def enqueue(task_id, trigger="manual", controlled=False, execution=None):
-    from db import SessionLocal
+    from core.db import SessionLocal
     if task_id in _controls and not controlled:
         return False
     with SessionLocal() as db:
@@ -135,7 +135,7 @@ def enqueue(task_id, trigger="manual", controlled=False, execution=None):
 @asynccontextmanager
 async def control_task(task_id):
     """Serialize delete/restart and wait for the old runner before changing rows."""
-    from db import SessionLocal
+    from core.db import SessionLocal
     if task_id in _controls:
         raise xiamenair.CollectionStopped("此任务正在停止、重启或删除，请稍候", "busy")
     _controls.add(task_id)
@@ -216,7 +216,7 @@ async def collect_task_item(item, flight_date, mf_only, task_id, lo, hi, rest, r
 
 
 async def run_task(task_id, trigger, execution=None):
-    from db import SessionLocal
+    from core.db import SessionLocal
     log_id = None
     status, message, detail = "success", "", []
     failure_kind = None
@@ -373,7 +373,7 @@ async def run_task(task_id, trigger, execution=None):
 
 
 async def loop():
-    from db import SessionLocal
+    from core.db import SessionLocal
     while True:
         try:
             with SessionLocal() as db:
@@ -389,7 +389,7 @@ async def loop():
 
 def start():
     global _loop_task
-    from db import SessionLocal
+    from core.db import SessionLocal
     with SessionLocal() as db:
         db.query(XiamenTask).filter(XiamenTask.status.in_(ACTIVE)).update(
             {"status": "idle", "enabled": 0, "next_run_at": None, "stop_requested": 0, "last_status": "interrupted"})

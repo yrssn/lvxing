@@ -7,9 +7,9 @@ from datetime import datetime, time as time_type
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
-import auth
-import scheduler
-from db import SessionLocal
+from core import auth
+from schedulers import bidding as scheduler
+from core.db import SessionLocal
 from models import QueryParam, ScrapeTask, TaskParam, TaskRunLog, User
 
 router = APIRouter(prefix="/api/tasks", tags=["tasks"])

@@ -9,7 +9,7 @@ import time
 
 from fastapi import Depends, HTTPException, Request
 
-from config import TOKEN_EXPIRE_HOURS
+from core.config import TOKEN_EXPIRE_HOURS
 from models import AppSetting, User
 
 PBKDF2_ITERATIONS = 100_000
@@ -53,7 +53,7 @@ def get_jwt_secret() -> str:
     global _secret_cache
     if _secret_cache:
         return _secret_cache
-    from db import SessionLocal
+    from core.db import SessionLocal
 
     db = SessionLocal()
     try:
@@ -115,7 +115,7 @@ def get_current_user(request: Request) -> User:
     if not auth_header.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="未登录")
     payload = decode_token(auth_header[7:].strip())
-    from db import SessionLocal
+    from core.db import SessionLocal
 
     db = SessionLocal()
     try:

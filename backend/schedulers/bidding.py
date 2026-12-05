@@ -59,7 +59,7 @@ def compute_initial_next_run(interval_days: int, time_of_day, weekdays: str = ""
 
 def startup_reset():
     """复位崩溃/强杀残留的 running 状态"""
-    from db import SessionLocal
+    from core.db import SessionLocal
 
     db = SessionLocal()
     try:
@@ -79,7 +79,7 @@ def startup_reset():
 
 def claim_task(task_id: int) -> bool:
     """CAS 抢占：idle -> running，成功返回 True（防双跑）"""
-    from db import SessionLocal
+    from core.db import SessionLocal
 
     db = SessionLocal()
     try:
@@ -96,8 +96,8 @@ def claim_task(task_id: int) -> bool:
 
 async def run_task(task_id: int, trigger: str = "schedule"):
     """执行一个任务：逐条抓取关联参数并入库，写执行日志。schedule 触发时推进 next_run_at。"""
-    import scraper
-    from db import SessionLocal
+    from services import scraper
+    from core.db import SessionLocal
 
     db = SessionLocal()
     try:
@@ -250,7 +250,7 @@ async def _loop():
     while True:
         try:
             now = datetime.now()
-            from db import SessionLocal
+            from core.db import SessionLocal
 
             db = SessionLocal()
             try:

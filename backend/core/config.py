@@ -3,7 +3,7 @@
 import os
 from pathlib import Path
 
-_BACKEND_DIR = Path(__file__).resolve().parent
+_BACKEND_DIR = Path(__file__).resolve().parents[1]
 
 
 def _load_dotenv(path: Path):

@@ -1,7 +1,7 @@
 -- ============================================================
 -- 九旅比价爬虫 数据库初始化脚本（MySQL 5.7+）
 -- 用法（二选一）：
---   1) 命令行: mysql -u root -p < schema.sql
+--   1) 从 backend 目录执行 mysql -u root -p < sql/schema.sql
 --   2) 客户端（Navicat 等）直接打开执行
 -- 说明：
 --   - 库名/连接信息见 backend/.env（默认库名 lvxing）

@@ -24,7 +24,7 @@ COOKIE_KEY = "cookie"
 # ---------- Cookie（系统设置） ----------
 
 def get_cookie() -> str:
-    from db import SessionLocal
+    from core.db import SessionLocal
 
     db = SessionLocal()
     try:
@@ -35,7 +35,7 @@ def get_cookie() -> str:
 
 
 def save_cookie(cookie: str) -> None:
-    from db import SessionLocal
+    from core.db import SessionLocal
 
     db = SessionLocal()
     try:
@@ -50,7 +50,7 @@ def save_cookie(cookie: str) -> None:
 
 
 def get_cookie_updated_at() -> str:
-    from db import SessionLocal
+    from core.db import SessionLocal
 
     db = SessionLocal()
     try:
@@ -148,15 +148,15 @@ async def scrape_and_save(params: dict, source: str = "manual", save: bool = Tru
     duplicate = False
     if save and rows:
         try:
-            import db
+            from repositories import history
 
-            recent_id = db.find_recent_history(params, seconds=10)
+            recent_id = history.find_recent_history(params, seconds=10)
             if recent_id is not None:
                 # 10 秒内同参数已入库（重复提交），复用已有历史，不再落库
                 history_id = recent_id
                 duplicate = True
             else:
-                history_id = db.save_query_result(params, rows, source=source)
+                history_id = history.save_query_result(params, rows, source=source)
         except Exception as e:
             print(f"[warn] 结果入库失败: {e}")
     return {

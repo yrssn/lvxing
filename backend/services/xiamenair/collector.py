@@ -8,11 +8,11 @@ from email.utils import parsedate_to_datetime
 from typing import NamedTuple
 
 import httpx
-import browser_client
-import miniapp
+from services.xiamenair import browser_client
+from services.xiamenair import miniapp
 
 from models import AppSetting, XiamenOffer, XiamenQuery
-from xiamen_parser import ResponseFormatError, parse_offers
+from services.xiamenair.parser import ResponseFormatError, parse_offers
 
 URL = "https://csapi-2a.xiamenair.com/offer/api/v3/offer/shopping"
 MAX_DAYS = 30
@@ -40,14 +40,14 @@ class LoginRetry(CollectionStopped):
 
 
 def read_setting(key):
-    from db import SessionLocal
+    from core.db import SessionLocal
     with SessionLocal() as db:
         row = db.query(AppSetting).filter_by(setting_key=key).first()
         return json.loads(row.setting_value) if row and row.setting_value else {}
 
 
 def write_setting(key, value):
-    from db import SessionLocal
+    from core.db import SessionLocal
     with SessionLocal() as db:
         row = db.query(AppSetting).filter_by(setting_key=key).first()
         if row is None:
@@ -220,7 +220,7 @@ gate = RequestGate()
 
 
 def public_settings():
-    import local_browser
+    from services.xiamenair import local_browser
     session, state = read_setting(SESSION_KEY), gate.state()
     return {
         "configured": miniapp.configured() if miniapp.selected() else browser_client.enabled() or bool(session.get("cookie") and session.get("uds")),
@@ -262,7 +262,7 @@ def query_result(query, rows, reuse=None):
 async def collect(origin, destination, flight_date, mf_only=True, task_id=None,
                   min_delay=30, max_delay=60, stopped=None, progress=None, manual=False, rest=RequestRest(),
                   repeat_collection=False, fresh_login=False):
-    from db import SessionLocal
+    from core.db import SessionLocal
     if manual and gate.lock.locked():
         raise CollectionStopped("厦航已有查询正在等待或执行，请稍后查看任务进度", "busy")
     async with gate.lock:
@@ -303,7 +303,7 @@ async def collect(origin, destination, flight_date, mf_only=True, task_id=None,
         except CollectionStopped as exc:
             if exc.kind != "session" or not browser_client.enabled():
                 raise
-            import local_browser
+            from services.xiamenair import local_browser
             endpoint = "local" if local_browser.selected() else "server"
             state = gate.state()
             resuming_login = (task_id is not None and state.get("blocked") and state.get("errorKind") == "session"

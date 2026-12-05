@@ -13,12 +13,10 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-import db
-from routers import auth, data, history, params, scrape, settings, tasks, users, xiamenair
-import xiamen_scheduler
-import local_browser
-import miniapp
-from scheduler import scheduler_start, scheduler_stop
+from core import db
+from routers import auth, data, history, local_browser, miniapp, params, scrape, settings, tasks, users, xiamenair
+from schedulers import xiamenair as xiamen_scheduler
+from schedulers.bidding import scheduler_start, scheduler_stop
 
 
 @asynccontextmanager

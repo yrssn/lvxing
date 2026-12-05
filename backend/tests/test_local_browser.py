@@ -3,9 +3,10 @@ import unittest
 from unittest.mock import AsyncMock, patch
 import httpx
 from fastapi import FastAPI, HTTPException
-import auth
-import browser_client
-import local_browser as relay
+from core import auth
+from services.xiamenair import browser_client
+from routers import local_browser as relay_api
+from services.xiamenair import local_browser as relay
 
 
 class LocalBrowserTests(unittest.IsolatedAsyncioTestCase):
@@ -13,12 +14,12 @@ class LocalBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.cfg = {}
         self.mock_config = patch.object(relay, 'config', side_effect=lambda: dict(self.cfg))
         self.mock_config.start()
-        self.mock_save = patch('xiamenair.write_setting', side_effect=lambda key, value: self.cfg.update(value))
+        self.mock_save = patch('services.xiamenair.collector.write_setting', side_effect=lambda key, value: self.cfg.update(value))
         self.mock_save.start()
         relay.pending.clear()
         relay.owner, relay.last_seen = '', 0
         app = FastAPI()
-        app.include_router(relay.router)
+        app.include_router(relay_api.router)
         app.dependency_overrides[auth.require_admin] = lambda: object()
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test')
 
@@ -53,8 +54,8 @@ class LocalBrowserTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_pair_allowed_while_other_work_is_busy(self):
         job = asyncio.get_running_loop().create_future()
-        with patch('xiamen_scheduler._jobs', {1: job}), patch('xiamenair.manual_login_active', True), \
-                patch('xiamenair.gate.lock', asyncio.Lock()) as lock:
+        with patch('schedulers.xiamenair._jobs', {1: job}), patch('services.xiamenair.collector.manual_login_active', True), \
+                patch('services.xiamenair.collector.gate.lock', asyncio.Lock()) as lock:
             async with lock:
                 for mode in ('server', 'miniapp', 'local'):
                     with self.subTest(mode=mode):
@@ -141,7 +142,7 @@ class LocalBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.connect()
         job = asyncio.create_task(asyncio.sleep(30))
         try:
-            with patch('xiamen_scheduler._jobs', {1:job}):
+            with patch('schedulers.xiamenair._jobs', {1:job}):
                 response = await self.client.post('/api/xiamenair/local/mode', json={'mode':'local'})
                 self.assertEqual(response.status_code, 409)
         finally:

@@ -6,8 +6,8 @@ from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-import auth
-import scraper
+from core import auth
+from services import scraper
 from models import User
 
 router = APIRouter(prefix="/api/scrape", tags=["scrape"])

@@ -4,7 +4,7 @@ import httpx
 
 
 def enabled():
-    import local_browser
+    from services.xiamenair import local_browser
     if local_browser.config().get("mode") == "miniapp":
         return False
     if local_browser.selected():
@@ -13,7 +13,7 @@ def enabled():
 
 
 async def call(path, body=None):
-    import local_browser
+    from services.xiamenair import local_browser
     if local_browser.selected():
         return await local_browser.call(path, body)
     token = os.getenv("BROWSER_WORKER_TOKEN", "")
@@ -29,7 +29,7 @@ async def call(path, body=None):
 
 
 async def shopping(origin, destination, flight_date):
-    from xiamenair import CollectionStopped
+    from services.xiamenair.collector import CollectionStopped
     result = await call("/query", {"dpt": origin, "arr": destination, "flightDate": str(flight_date)})
     if result.get("error"):
         kind = {"authentication": "session", "transient_network": "transient_network"}.get(result["error"], "browser")

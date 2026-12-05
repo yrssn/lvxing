@@ -14,11 +14,11 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-import auth
-import db
-import xiamenair as service
-import xiamen_scheduler as scheduler
-from xiamen_parser import parse_offers, ResponseFormatError
+from core import auth
+from core import db
+from services.xiamenair import collector as service
+from schedulers import xiamenair as scheduler
+from services.xiamenair.parser import parse_offers, ResponseFormatError
 from models import Base, QueryParam, User, XiamenTask, XiamenTaskLog, XiamenQuery, XiamenOffer
 from routers import xiamenair as api
 
@@ -27,7 +27,7 @@ FIXTURE = json.loads((Path(__file__).parent / "fixtures/xiamen_shopping.json").r
 
 class ParserTests(unittest.TestCase):
     def test_auth_errors_distinguish_missing_uds_from_login(self):
-        with patch('browser_client.enabled', return_value=True):
+        with patch('services.xiamenair.browser_client.enabled', return_value=True):
             kind, message = service.response_error(httpx.Response(200), {'success':False,'code':956100,'tip':'uds-empty'})
         self.assertEqual(kind, 'session')
         self.assertIn('uds 缺失', message)
@@ -211,8 +211,8 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                                        {"success": True}])
         start = service.now_cn().replace(hour=23, minute=30)
         with patch.object(service, "now_cn", return_value=start) as now, patch.object(service, "gate", gate), \
-             patch("browser_client.enabled", return_value=True), patch("browser_client.shopping", shopping), \
-             patch("browser_client.call", login):
+             patch("services.xiamenair.browser_client.enabled", return_value=True), patch("services.xiamenair.browser_client.shopping", shopping), \
+             patch("services.xiamenair.browser_client.call", login):
             await scheduler.run_task(tid, "manual")
             with self.sessions() as session:
                 old = session.query(XiamenTaskLog).one()
@@ -259,8 +259,8 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         gate = service.RequestGate(clock=lambda: clock.now, sleep=clock.sleep, uniform=lambda a, b: a)
         shopping = AsyncMock(return_value=httpx.Response(401, json={"code": 1001}))
         login = AsyncMock(return_value={"success": True})
-        with patch.object(service, "gate", gate), patch("browser_client.enabled", return_value=True), \
-             patch("browser_client.shopping", shopping), patch("browser_client.call", login):
+        with patch.object(service, "gate", gate), patch("services.xiamenair.browser_client.enabled", return_value=True), \
+             patch("services.xiamenair.browser_client.shopping", shopping), patch("services.xiamenair.browser_client.call", login):
             await scheduler.run_task(tid, "manual")
             with self.sessions() as session:
                 first = session.query(XiamenTaskLog).one()
@@ -277,8 +277,8 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(task.next_run_at)
 
     async def test_desktop_rejects_sms_after_switching_browsers(self):
-        with patch('local_browser.config', return_value={'mode': 'server'}), \
-             patch('browser_client.call', AsyncMock()) as worker:
+        with patch('services.xiamenair.local_browser.config', return_value={'mode': 'server'}), \
+             patch('services.xiamenair.browser_client.call', AsyncMock()) as worker:
             response = self.client.post('/api/xiamenair/browser/login/sms',
                 headers={'X-Xiamen-Endpoint': 'local'}, json={'challengeId': 'sample', 'code': '123456'})
         self.assertEqual(response.status_code, 409)
@@ -288,8 +288,8 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         state = service.gate.state()
         state.update(errorKind='risk', cooldownUntil=service.time.time() + 3600, count=9)
         service.gate.save(state)
-        with patch('browser_client.enabled', return_value=True), \
-             patch('browser_client.call', AsyncMock(return_value={'success': True, 'message': '已验证'})) as transport:
+        with patch('services.xiamenair.browser_client.enabled', return_value=True), \
+             patch('services.xiamenair.browser_client.call', AsyncMock(return_value={'success': True, 'message': '已验证'})) as transport:
             response = self.client.post('/api/xiamenair/browser/login/sms', json={'challengeId': 'abc', 'code': '123456'})
             self.assertTrue(response.json()['success'])
             self.assertNotIn('123456', response.text)
@@ -307,8 +307,8 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         async def shopping(*args):
             sent.append(clock.now)
             return httpx.Response(401, json={'code': 1001}) if len(sent) == 1 else httpx.Response(200, json=FIXTURE)
-        with patch.object(service, 'gate', actual_gate), patch('browser_client.enabled', return_value=True), \
-             patch('browser_client.shopping', shopping), patch('browser_client.call', AsyncMock(return_value={'success': True})):
+        with patch.object(service, 'gate', actual_gate), patch('services.xiamenair.browser_client.enabled', return_value=True), \
+             patch('services.xiamenair.browser_client.shopping', shopping), patch('services.xiamenair.browser_client.call', AsyncMock(return_value={'success': True})):
             await service.collect('SHA', 'MEL', date(2026, 11, 25))
             self.assertEqual(actual_gate.state()['count'], 2)
             self.assertGreaterEqual(sent[1] - sent[0], 90)
@@ -317,8 +317,8 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
     async def test_auto_login_recovers_once_and_retries_through_gate(self):
         fake_gate = service.RequestGate()
         fake_gate.send = AsyncMock(side_effect=[service.CollectionStopped('厦航要求重新认证', 'session'), FIXTURE])
-        with patch.object(service, 'gate', fake_gate), patch('browser_client.enabled', return_value=True), \
-             patch('browser_client.call', AsyncMock(return_value={'success': True})) as login:
+        with patch.object(service, 'gate', fake_gate), patch('services.xiamenair.browser_client.enabled', return_value=True), \
+             patch('services.xiamenair.browser_client.call', AsyncMock(return_value={'success': True})) as login:
             result = await service.collect('SHA', 'MEL', date(2026, 11, 25))
             self.assertGreater(result['rowCount'], 0)
             self.assertEqual(fake_gate.send.await_count, 2)
@@ -338,8 +338,8 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                 return {"success": False, "retryable": True, "retryAfter": 900,
                         "reasonKind": "transient_before_submit", "message": "登录页已过期"}
             return {"success": True}
-        with patch.object(service, "gate", gate), patch("browser_client.enabled", return_value=True), \
-             patch("browser_client.shopping", shopping), patch("browser_client.call", login):
+        with patch.object(service, "gate", gate), patch("services.xiamenair.browser_client.enabled", return_value=True), \
+             patch("services.xiamenair.browser_client.shopping", shopping), patch("services.xiamenair.browser_client.call", login):
             await scheduler.run_task(tid, "manual")
         self.assertEqual(attempts[1] - attempts[0], 900)
         self.assertEqual(shopping.await_count, 2)
@@ -365,8 +365,8 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         login = AsyncMock(return_value={"success": False, "retryable": True, "retryAfter": 900,
                                         "reasonKind": "unconfirmed_after_submit", "message": "待复核"})
         shopping = AsyncMock(return_value=httpx.Response(401, json={"code": 1001}))
-        with patch.object(service, "gate", gate), patch("browser_client.enabled", return_value=True), \
-             patch("browser_client.shopping", shopping), patch("browser_client.call", login):
+        with patch.object(service, "gate", gate), patch("services.xiamenair.browser_client.enabled", return_value=True), \
+             patch("services.xiamenair.browser_client.shopping", shopping), patch("services.xiamenair.browser_client.call", login):
             await scheduler.run_task(tid, "manual")
         login.assert_awaited_once()
         shopping.assert_awaited_once()
@@ -384,8 +384,8 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             for kind in ("cooldown", "transient_before_submit", "transient_before_submit")
         ])
         shopping = AsyncMock(return_value=httpx.Response(401, json={"code": 1001}))
-        with patch.object(service, "gate", gate), patch("browser_client.enabled", return_value=True), \
-             patch("browser_client.shopping", shopping), patch("browser_client.call", login):
+        with patch.object(service, "gate", gate), patch("services.xiamenair.browser_client.enabled", return_value=True), \
+             patch("services.xiamenair.browser_client.shopping", shopping), patch("services.xiamenair.browser_client.call", login):
             await scheduler.run_task(tid, "manual")
         self.assertEqual(login.await_count, 3)
         shopping.assert_awaited_once()
@@ -402,8 +402,8 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         response = {"success": True, "code": 0, "result": {"odInfos": []}}
         shopping = AsyncMock(return_value=httpx.Response(200, json=response))
         login = AsyncMock(return_value={"success": True})
-        with patch.object(service, "gate", gate), patch("browser_client.enabled", return_value=True), \
-             patch("browser_client.shopping", shopping), patch("browser_client.call", login):
+        with patch.object(service, "gate", gate), patch("services.xiamenair.browser_client.enabled", return_value=True), \
+             patch("services.xiamenair.browser_client.shopping", shopping), patch("services.xiamenair.browser_client.call", login):
             await scheduler.run_task(tid, "manual")
         login.assert_awaited_once_with("/login", {"manual": False})
         shopping.assert_awaited_once()
@@ -419,8 +419,8 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                 gate.save({})
                 shopping = AsyncMock(return_value=httpx.Response(401, json={"code": 1001}))
                 login = AsyncMock(return_value=failure)
-                with patch.object(service, "gate", gate), patch("browser_client.enabled", return_value=True), \
-                     patch("browser_client.shopping", shopping), patch("browser_client.call", login):
+                with patch.object(service, "gate", gate), patch("services.xiamenair.browser_client.enabled", return_value=True), \
+                     patch("services.xiamenair.browser_client.shopping", shopping), patch("services.xiamenair.browser_client.call", login):
                     await scheduler.run_task(tid, "manual")
                 login.assert_awaited_once()
                 shopping.assert_awaited_once()
@@ -434,16 +434,16 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         for message, kind, expected_login in [('限流', 'risk', 0), ('uds 缺失', 'session', 0), ('厦航要求重新认证', 'session', 1)]:
             fake_gate = service.RequestGate()
             fake_gate.send = AsyncMock(side_effect=service.CollectionStopped(message, kind))
-            with patch.object(service, 'gate', fake_gate), patch('browser_client.enabled', return_value=True), \
-                 patch('browser_client.call', AsyncMock(return_value={'success': True})) as login:
+            with patch.object(service, 'gate', fake_gate), patch('services.xiamenair.browser_client.enabled', return_value=True), \
+                 patch('services.xiamenair.browser_client.call', AsyncMock(return_value={'success': True})) as login:
                 with self.assertRaises(service.CollectionStopped):
                     await service.collect('SHA', 'MEL', date(2026, 11, 25))
                 self.assertEqual(login.await_count, expected_login)
                 self.assertEqual(fake_gate.send.await_count, expected_login + 1)
 
     async def test_login_settings_require_admin_and_do_not_echo_password(self):
-        with patch('browser_client.enabled', return_value=True), \
-             patch('browser_client.call', AsyncMock(return_value={'configured': True})) as transport:
+        with patch('services.xiamenair.browser_client.enabled', return_value=True), \
+             patch('services.xiamenair.browser_client.call', AsyncMock(return_value={'configured': True})) as transport:
             response = self.client.post('/api/xiamenair/browser/login/config', json={
                 'enabled': True, 'account': 'example-user', 'password': 'secret-test', 'consent': True})
             self.assertEqual(response.status_code, 200)
@@ -458,14 +458,14 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         state = service.gate.state()
         state.update(errorKind='risk', cooldownUntil=service.time.time() + 3600)
         service.gate.save(state)
-        with patch('browser_client.enabled', return_value=True), patch('browser_client.call', AsyncMock(return_value={'success': True})) as login:
+        with patch('services.xiamenair.browser_client.enabled', return_value=True), patch('services.xiamenair.browser_client.call', AsyncMock(return_value={'success': True})) as login:
             self.assertEqual(self.client.post('/api/xiamenair/browser/login').status_code, 200)
             login.assert_awaited_once_with('/login', {'manual': True})
             self.assertEqual(service.gate.state()['cooldownUntil'], state['cooldownUntil'])
 
     async def test_manual_login_stops_active_tasks_without_collecting(self):
         task_id = self.task(status='running', enabled=1)
-        with patch('browser_client.enabled', return_value=True), patch('browser_client.call', AsyncMock(return_value={'success': True})) as login:
+        with patch('services.xiamenair.browser_client.enabled', return_value=True), patch('services.xiamenair.browser_client.call', AsyncMock(return_value={'success': True})) as login:
             response = self.client.post('/api/xiamenair/browser/login', json={})
             self.assertEqual(response.status_code, 200)
             login.assert_awaited_once_with('/login', {'manual': True})
@@ -516,7 +516,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                 job.cancel()
 
     async def test_recover_clears_schema_error_preserves_count_and_interval(self):
-        import browser_client
+        from services.xiamenair import browser_client
         state=service.gate.state()
         state.update(count=13, cooldownUntil=service.time.time()+900, reason='厦航响应解析失败',
                      errorKind='schema', nextAllowed=123456, blocked=False)
@@ -531,7 +531,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restored['reason'],'')
 
     async def test_recover_preserves_risk_cooldown(self):
-        import browser_client
+        from services.xiamenair import browser_client
         state=service.gate.state()
         state.update(cooldownUntil=service.time.time()+3600, reason='限流', errorKind='risk')
         service.gate.save(state)
@@ -541,7 +541,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(service.gate.state()['cooldownUntil'],state['cooldownUntil'])
 
     async def test_recover_failed_browser_does_not_clear_state(self):
-        import browser_client
+        from services.xiamenair import browser_client
         state=service.gate.state();state.update(reason='解析失败',errorKind='schema')
         service.gate.save(state)
         with patch.object(browser_client,'enabled',return_value=True), patch.object(browser_client,'call',AsyncMock(side_effect=RuntimeError())):
@@ -829,7 +829,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(log.detail[0]['resumed'])
 
     async def test_browser_collector_does_not_require_saved_cookie(self):
-        import browser_client
+        from services.xiamenair import browser_client
         fake_gate=service.RequestGate()
         async def send(operation,*args):
             return (await operation()).json()
@@ -840,7 +840,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             shopping.assert_awaited_once()
 
     async def test_browser_handover_preserves_cooldown_and_quota(self):
-        import browser_client
+        from services.xiamenair import browser_client
         state=service.gate.state();state.update(count=7,blocked=True,cooldownUntil=service.time.time()+3600)
         service.gate.save(state)
         with patch.object(browser_client,'enabled',return_value=True), patch.object(browser_client,'call',AsyncMock(return_value={'maintenance':False})):

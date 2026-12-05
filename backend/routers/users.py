@@ -5,8 +5,8 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
-import auth
-from db import SessionLocal
+from core import auth
+from core.db import SessionLocal
 from models import User
 
 router = APIRouter(prefix="/api/users", tags=["users"])

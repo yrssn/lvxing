@@ -14,12 +14,13 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-import auth
-import db
-import browser_client
-import local_browser
-import miniapp
-import xiamenair as service
+from core import auth
+from core import db
+from services.xiamenair import browser_client
+from services.xiamenair import local_browser
+from services.xiamenair import miniapp
+from routers import local_browser as relay_api, miniapp as miniapp_api
+from services.xiamenair import collector as service
 from models import Base, User, XiamenQuery
 
 SAMPLE = dict(accessToken="test-token-only", uds="test-uds-only", device="test-device-only",
@@ -38,7 +39,7 @@ class MiniappTests(unittest.IsolatedAsyncioTestCase):
                         patch.object(service, 'gate', service.RequestGate())]
         for p in self.patches: p.start()
         app = FastAPI()
-        app.include_router(miniapp.router); app.include_router(local_browser.router)
+        app.include_router(miniapp_api.router); app.include_router(relay_api.router)
         app.dependency_overrides[auth.get_current_user] = lambda: User(id=1, is_admin=1)
         self.app = app
         self.client = TestClient(app)
