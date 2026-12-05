@@ -33,9 +33,9 @@
 
 ## 技术实现
 
-- `backend/miniapp.py`：独立 HTTP 传输与管理员凭据接口。固定厦航域名、关闭自动重定向，45 秒超时；不执行微信上报请求，不调用浏览器登录，也不重放下单请求。
-- `backend/local_browser.py`：模式扩展为 `server/local/miniapp`，保留原配对及本地心跳协议。切换不自动启动任务。
-- `backend/xiamenair.py`：统一请求锁、限速、业务错误判断、解析与事务入库。小程序缓存使用 `XiamenQuery.source=mini_man/mini_task`，与原 `manual/task` 缓存隔离，避免用网页结果冒充小程序验证。
+- `backend/routers/miniapp.py` 提供管理员凭据接口。`backend/services/xiamenair/miniapp.py` 实现凭据加密及独立 HTTP 传输，固定厦航域名、关闭自动重定向，超时为 45 秒。请求范围仅限航班查询。
+- `backend/services/xiamenair/local_browser.py` 管理 `server/local/miniapp` 模式切换、配对及本地心跳状态。切换后由操作者启动任务。
+- `backend/services/xiamenair/collector.py` 管理请求锁、限速、业务错误判断、解析与事务入库。小程序缓存使用 `XiamenQuery.source=mini_man/mini_task`，网页缓存使用 `manual/task`。
 - `frontend/src/components/XiamenMiniapp.vue`：保存凭据、启用后的单航线试查、错误恢复。原浏览器功能继续由原组件管理。
 - `backend/tests/test_miniapp.py`：离线覆盖管理员权限、加密、不回显、错误输入脱敏、忙碌保护、切换、缓存隔离、请求形状和不自动重登。
 

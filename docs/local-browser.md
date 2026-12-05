@@ -107,9 +107,9 @@ Windows Python 客户端 → 进程内 FastAPI 浏览器服务 → Playwright �
 - `start-local-browser.ps1`：创建环境、检测浏览器、设置运行参数、启动客户端。默认设置 `BROWSER_HEADLESS=1`；`-ShowBrowser` 设置为 0。脚本提示使用 ASCII，兼容 Windows PowerShell 5.1。
 - `browser-worker/local_client.py`：获取网址和连接密钥，配置专用 profile，启动浏览器服务生命周期；通过 httpx 与服务器通信。调用进程内服务使用 ASGITransport，不在本机监听 HTTP 端口。
 - `browser-worker/app.py`：复用服务器浏览器的查询、登录、验证码、维护模式逻辑。`launch_persistent_context` 保存专用浏览器会话；`BROWSER_EXECUTABLE_PATH` 指定安装路径。服务器未设置 `BROWSER_HEADLESS` 时仍使用原可见模式。
-- `backend/local_browser.py`：执行端认证、心跳、命令投递、结果回传，以及切换和配对接口。
-- `backend/browser_client.py`：按所选模式分发，服务器模式继续调用原 browser 服务，本地模式经过命令转发。
-- `backend/xiamen_scheduler.py` 和 `backend/xiamenair.py`：继续负责队列、查询节奏、缓存、解析和入库，本地端不直接连接数据库。
+- 本机采集端的认证、心跳、配对和切换接口位于 `backend/routers/local_browser.py`。连接状态、命令投递和结果回传由 `backend/services/xiamenair/local_browser.py` 管理。
+- `backend/services/xiamenair/browser_client.py` 按所选模式将请求发给服务器浏览器或本机采集端。
+- `backend/schedulers/xiamenair.py` 调度任务，`backend/services/xiamenair/collector.py` 控制查询节奏、读取缓存并将结果入库。
 - `XiamenSettings.vue` / `XiamenConnection.vue`：管理执行端、配对及共享登录操作。
 
 ### 通信协议和认证
