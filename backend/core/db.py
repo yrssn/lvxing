@@ -42,6 +42,7 @@ _MIGRATION_STATEMENTS = [
     "ALTER TABLE xiamen_task ADD COLUMN rest_every INT NOT NULL DEFAULT 10",
     "ALTER TABLE xiamen_task ADD COLUMN repeat_collection INT NOT NULL DEFAULT 0",
     "ALTER TABLE xiamen_task ADD COLUMN failure_retry_hours INT NOT NULL DEFAULT 2",
+    "ALTER TABLE xiamen_task ADD COLUMN failure_retry_minutes INT NULL",
     "ALTER TABLE xiamen_task ADD COLUMN retry_log_id INT NULL",
     "ALTER TABLE xiamen_task ADD COLUMN rest_min_seconds INT NOT NULL DEFAULT 180",
     "ALTER TABLE xiamen_task ADD COLUMN rest_max_seconds INT NOT NULL DEFAULT 300",

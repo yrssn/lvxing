@@ -189,7 +189,12 @@ class RequestGate:
                 self.fail(state, kind, message, response.headers.get("retry-after"))
                 raise CollectionStopped(message, kind)
         except CollectionStopped as exc:
-            if exc.kind in ("transient_network", "query_page") and pause:
+            if exc.kind == "startup_login":
+                # The worker has not opened a shopping page yet.
+                state["count"] -= 1
+                state["nextAllowed"] = until
+                self.save(state)
+            elif exc.kind in ("transient_network", "query_page") and pause:
                 state["nextAllowed"] = max(state["nextAllowed"], self.clock() + pause)
                 self.save(state)
             raise
@@ -295,13 +300,19 @@ async def collect(origin, destination, flight_date, mf_only=True, task_id=None,
             if use_miniapp:
                 return await miniapp.shopping(origin, destination, flight_date)
             if browser_client.enabled():
-                return await browser_client.shopping(origin, destination, flight_date)
+                try:
+                    return await browser_client.shopping(origin, destination, flight_date)
+                except httpx.TransportError as exc:
+                    if task_id is None:
+                        raise
+                    raise CollectionStopped(f"采集端连接失败（{type(exc).__name__}）", "network") from None
             async with httpx.AsyncClient(timeout=45, follow_redirects=False) as client:
                 return await client.post(URL, headers=headers, json=request_body(origin, destination, flight_date))
+        recovery_message = ""
         try:
             data = await gate.send(operation, min_delay, max_delay, stopped, progress, rest)
         except CollectionStopped as exc:
-            if exc.kind != "session" or not browser_client.enabled():
+            if exc.kind not in ("session", "startup_login", "query_page") or not browser_client.enabled():
                 raise
             from services.xiamenair import local_browser
             endpoint = "local" if local_browser.selected() else "server"
@@ -310,17 +321,19 @@ async def collect(origin, destination, flight_date, mf_only=True, task_id=None,
                               and (state.get("loginRetryEndpoint") == endpoint or
                                    str(exc) in ("上次自动登录未成功，请在连接设置检查后手动测试",
                                                 "仍未收到官网会员状态确认，请在浏览器检查后手动登录")))
-            if not resuming_login and not str(exc).startswith("厦航要求重新认证"):
+            old_page_failure = (task_id is not None and state.get("blocked") and
+                                str(exc).startswith("厦航拒绝查询：请求凭据 uds 缺失（HTTP 200，业务码 956100）"))
+            if exc.kind == "session" and not resuming_login and not old_page_failure and not str(exc).startswith("厦航要求重新认证"):
                 raise
             if state.get("cooldownUntil", 0) > gate.clock():
                 raise CollectionStopped("厦航采集仍在冷却，请等待冷却结束", "cooldown") from None
             if stopped and stopped():
                 raise CollectionStopped("已停止；已完成的数据保留", "cancelled")
             if progress:
-                progress("正在恢复厦航登录，验证成功后继续当前查询")
+                progress("正在自动登录厦航，登录后继续当前查询")
             try:
                 options = {"manual": False}
-                if fresh_login:
+                if fresh_login or (task_id is not None and not resuming_login) or exc.kind in ("startup_login", "query_page"):
                     options["freshPage"] = True
                 login = await browser_client.call("/login", options)
             except Exception:
@@ -343,14 +356,21 @@ async def collect(origin, destination, flight_date, mf_only=True, task_id=None,
             state.pop("loginRetryEndpoint", None)
             state.update(blocked=False, reason="", errorKind="")
             gate.save(state)
+            recovery_message = str(exc) if exc.kind == "query_page" else "自动登录后已重新查询"
+            if progress:
+                progress("登录成功，正在重新查询当前航线和日期")
             # The retry still passes the shared interval, count and stop checks.
             try:
-                data = await gate.send(operation, min_delay, max_delay, stopped, progress, rest)
+                after_login = (lambda text: progress("登录成功，重查当前航线。" + text)) if progress else None
+                data = await gate.send(operation, min_delay, max_delay, stopped, after_login, rest)
             except CollectionStopped as retry_error:
-                if retry_error.kind == "session" and str(retry_error).startswith("厦航要求重新认证"):
-                    message = "会员登录已验证成功，但当前航班查询仍要求重新认证"
-                    gate.fail(gate.state(), "session", message, login_endpoint=endpoint)
-                    raise CollectionStopped(message, "login_retry") from None
+                if retry_error.kind == "query_page" or (
+                        retry_error.kind == "session" and str(retry_error).startswith("厦航要求重新认证")):
+                    if retry_error.kind == "session":
+                        state = gate.state()
+                        state.update(blocked=False, reason="", errorKind="")
+                        gate.save(state)
+                    raise CollectionStopped(f"会员登录已验证成功，但查询仍失败。{retry_error}", "query_retry") from None
                 if retry_error.kind == "session":
                     gate.fail(gate.state(), "session", str(retry_error))
                 raise
@@ -371,4 +391,7 @@ async def collect(origin, destination, flight_date, mf_only=True, task_id=None,
                                    base_amount=row["baseAmount"], currency=row["currency"], all_mf=int(row["allMf"]),
                                    payload=row, created_at=query.created_at))
             db.commit()
-            return query_result(query, rows)
+            result = query_result(query, rows)
+            if recovery_message:
+                result["pageRetryMessage"] = recovery_message
+            return result

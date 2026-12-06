@@ -65,7 +65,7 @@ class TaskPanel(QWidget):
         self.run.setEnabled(ready and bool(status) and status not in ("queued", "running", "stopping"))
         self.stop.setEnabled(ready and (status in ("queued", "running") or bool(row.get("retryLogId"))))
         self.stop.setText("取消重试" if row.get("retryLogId") else "停止任务")
-        self.retry.setEnabled(ready and "failureRetryHours" in row)
+        self.retry.setEnabled(ready and ("failureRetryMinutes" in row or "failureRetryHours" in row))
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -131,13 +131,15 @@ class TaskPanel(QWidget):
         task_id = self.selector.currentData()
         row = self.tasks.get(task_id, {})
         dialog, form = self.management.form("失败后重试")
-        wait_hours = QSpinBox()
-        wait_hours.setRange(0, 720)
-        wait_hours.setValue(row.get("failureRetryHours", 2))
-        form.addRow("多少小时后续跑一次（0 关闭）", wait_hours)
+        unit = "minutes" if "failureRetryMinutes" in row else "hours"
+        wait = QSpinBox()
+        wait.setRange(0, 43200 if unit == "minutes" else 720)
+        wait.setValue(row.get("failureRetryMinutes", row.get("failureRetryHours", 2)))
+        label_text = "分钟" if unit == "minutes" else "小时"
+        form.addRow(f"重试间隔（{label_text}，0 关闭）", wait)
         if self.management.accept_form(dialog, form):
-            hours = wait_hours.value()
-            self.management.submit(lambda c: request(c, "PUT", f"{ROOT}/tasks/{task_id}/failure-retry", {"hours": hours}),
+            delay = wait.value()
+            self.management.submit(lambda c: request(c, "PUT", f"{ROOT}/tasks/{task_id}/failure-retry", {unit: delay}),
                                    lambda result: self.refresh(), on_error=self.failed)
         else:
             self.timer.start(5000)

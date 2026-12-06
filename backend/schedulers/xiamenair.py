@@ -203,18 +203,17 @@ async def control_task(task_id):
 
 
 async def collect_task_item(item, flight_date, mf_only, task_id, lo, hi, rest, repeat_collection, progress,
-                            fresh_login=False, retry_page=False):
+                            fresh_login=False):
     def stopped():
         return stop_requested(task_id)
 
     attempt = 0
-    page_retried = False
     login_retry_used = False
     login_cooldown_waited = False
     while True:
         if stopped():
             raise xiamenair.CollectionStopped("已停止，已完成的数据保留", "cancelled")
-        retry_label = "查询页缺少 uds，换新页面重试，" if page_retried else ""
+        retry_label = ""
         if attempt:
             item["retryCount"] = attempt
             retry_label = f"连接中断，自动重试 {attempt}/{NETWORK_RETRIES}，"
@@ -224,8 +223,8 @@ async def collect_task_item(item, flight_date, mf_only, task_id, lo, hi, rest, r
                 stopped=stopped, progress=lambda msg: progress(retry_label + msg), rest=rest,
                 repeat_collection=repeat_collection, **({"fresh_login": True} if fresh_login else {}))
         except xiamenair.LoginRetry as exc:
-            if exc.reason != "cooldown":
-                fresh_login = False
+            if exc.reason != "cooldown" or not login_retry_used:
+                fresh_login = exc.reason != "unconfirmed_after_submit"
             if exc.reason == "cooldown":
                 if login_cooldown_waited:
                     raise xiamenair.CollectionStopped(f"登录仍在冷却。{exc}", "login_retry") from None
@@ -246,21 +245,15 @@ async def collect_task_item(item, flight_date, mf_only, task_id, lo, hi, rest, r
             finally:
                 xiamenair.gate.login_retry_at = None
         except xiamenair.CollectionStopped as exc:
-            if exc.kind == "query_page" and retry_page and not page_retried:
-                # Each browser query opens a fresh tab. Go through the shared request
-                # gate again so the previous request's spacing, rest and stop apply.
-                page_retried = True
-                item["pageRetryMessage"] = str(exc)
-                fresh_login = True
-                continue
             if exc.kind != "transient_network":
                 raise
             if attempt == NETWORK_RETRIES:
-                item.update(skipped=True, error=f"已重试 {attempt} 次，跳过本条。{exc}")
-                return item["error"]
+                raise xiamenair.CollectionStopped(f"已重试 {attempt} 次，当前查询仍失败。{exc}", "network") from None
             attempt += 1
         else:
             item.update(queryId=result["queryId"], rowCount=result["rowCount"], cached=result["cached"])
+            if result.get("pageRetryMessage"):
+                item["pageRetryMessage"] = result["pageRetryMessage"]
             if result.get("reuse") == "history":
                 item.update(reuse="history", capturedAt=result["capturedAt"])
             return result["message"]
@@ -310,7 +303,6 @@ async def run_task(task_id, trigger, execution=None):
                 if not task or task.stop_requested:
                     raise xiamenair.CollectionStopped("已取消排队，未发送请求", "cancelled")
                 task.status = "running"
-                retry_page = bool(task.failure_retry_hours)
                 task.last_run_at = xiamenair.now_cn()
                 # Resume only the latest incomplete run with exactly the same route/date scope.
                 config = execution if execution is not None else task_scope(task)
@@ -358,8 +350,7 @@ async def run_task(task_id, trigger, execution=None):
                     try:
                         item_message = await collect_task_item(
                             item, flight_date, mf_only, task_id, lo, hi, rest, config['repeatCollection'],
-                            lambda msg: progress(prefix + msg), fresh_login=trigger in ("retry", "resume_log"),
-                            retry_page=retry_page)
+                            lambda msg: progress(prefix + msg), fresh_login=trigger in ("retry", "resume_log"))
                     except xiamenair.CollectionStopped as e:
                         item["error"] = str(e)
                         detail.append(item)
@@ -373,12 +364,8 @@ async def run_task(task_id, trigger, execution=None):
                         log.message = prefix + item_message
                         db.commit()
             if not message:
-                skipped = sum(1 for item in detail if item.get("skipped"))
-                if skipped:
-                    message = f"已处理 {completed}/{total} 条，成功 {completed - skipped} 条，网络中断跳过 {skipped} 条，获得 {offer_count} 条优惠（含复用缓存）"
-                else:
-                    reused = sum(1 for item in detail if item.get("resumed") or item.get("cached"))
-                    message = f"完成 {completed}/{total} 项，其中复用 {reused} 项，合计 {offer_count} 条优惠"
+                reused = sum(1 for item in detail if item.get("resumed") or item.get("cached"))
+                message = f"完成 {completed}/{total} 项，其中复用 {reused} 项，合计 {offer_count} 条优惠"
     except xiamenair.CollectionStopped as e:
         status = "cancelled" if e.kind == "cancelled" else "blocked"
         failure_kind = e.kind
@@ -411,11 +398,11 @@ async def run_task(task_id, trigger, execution=None):
                 log.completed, log.offer_count = completed, offer_count
                 log.finished_at = xiamenair.now_cn()
             if task:
-                retry = (log_id and failure_kind in ("login_retry", "network", "failed", "query_page") and task.failure_retry_hours
-                         and not task.stop_requested and trigger != "retry")
+                retry = (log_id and failure_kind in ("login_retry", "network", "failed", "query_retry") and task.retry_minutes
+                         and not task.stop_requested)
                 if retry:
                     task.retry_log_id = log_id
-                    task.next_run_at = log.finished_at + timedelta(hours=task.failure_retry_hours)
+                    task.next_run_at = log.finished_at + timedelta(minutes=task.retry_minutes)
                     log.message = f"{message}。将在 {task.next_run_at:%Y-%m-%d %H:%M} 从此记录自动续跑"
                 elif failure_kind in ("session", "risk", "schema", "configuration", "browser", "login_retry"):
                     task.enabled = 0

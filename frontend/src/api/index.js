@@ -85,7 +85,6 @@ export const apiXiamenResetWindow = () => post('/api/xiamenair/browser/window/re
 export const apiXiamenLoginConfig = (data) => post('/api/xiamenair/browser/login/config', data)
 export const apiXiamenLoginTest = (data = {}) => post('/api/xiamenair/browser/login', data)
 export const apiXiamenLoginSms = (data) => post('/api/xiamenair/browser/login/sms', data)
-export const apiXiamenBrowserMode = (maintenance) => post('/api/xiamenair/browser/mode', { maintenance })
 export const apiMiniappSettings = () => get('/api/xiamenair/miniapp/settings')
 export const apiMiniappSave = (data) => put('/api/xiamenair/miniapp/settings', data)
 export const apiMiniappDelete = () => del('/api/xiamenair/miniapp/settings')

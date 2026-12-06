@@ -144,8 +144,6 @@ class ManagementPanel(QWidget):
         self.refresh_button = make_button("刷新状态", self.refresh, login_row)
         browser_layout.addLayout(login_row)
         ops = QHBoxLayout()
-        self.maintenance_button = make_button("进入登录维护", lambda: self.maintenance(True), ops)
-        self.handback_button = make_button("交还采集", lambda: self.maintenance(False), ops)
         self.remote_button = make_button("打开远程浏览器", self.open_remote, ops)
         browser_layout.addLayout(ops)
         layout.addWidget(browser_group)
@@ -186,8 +184,8 @@ class ManagementPanel(QWidget):
         eligible = ready and mode in ("server", "local") and bool(self.browser.get("available"))
         sms = self.browser.get("sms") or {}
         waiting = sms.get("waiting", False)
-        status = ("采集中" if self.browser.get("busy") else "登录维护中"
-                  if self.browser.get("maintenance") else "已交还采集")
+        status = ("正在处理" if self.browser.get("busy") else "首次查询时自动登录"
+                  if self.browser.get("startupLogin") else "就绪")
         if not self.browser.get("available"):
             status = ("当前使用小程序接口" if mode == "miniapp" else "浏览器未就绪")
         self.session_label.setText(
@@ -205,8 +203,6 @@ class ManagementPanel(QWidget):
         self.refresh_button.setEnabled(ready)
         self.login_button.setEnabled(eligible and not waiting)
         self.sms_button.setEnabled(eligible and waiting and bool(sms.get("challengeId")) and sms.get("attemptsLeft", 3) > 0)
-        self.handback_button.setEnabled(eligible and bool(self.browser.get("maintenance")) and not waiting)
-        self.maintenance_button.setEnabled(eligible and not self.browser.get("maintenance"))
         self.remote_button.setEnabled(connected and mode == "server" and self.browser.get("enabled", False))
         self.stateChanged.emit()
 
@@ -382,9 +378,6 @@ class ManagementPanel(QWidget):
         self.browser_action(mode, "login/sms", {"challengeId": challenge, "code": code.text()},
                             "正在验证短信…", "请刷新登录状态")
 
-    def maintenance(self, value):
-        self.browser_action(self.relay.get("mode"), "mode", {"maintenance": value},
-                            "正在切换浏览器状态…", "已进入登录维护" if value else "已交还采集")
 
     def open_remote(self):
         QDesktopServices.openUrl(QUrl(f"http://127.0.0.1:{self.remote_port}/vnc.html"))

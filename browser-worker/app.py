@@ -25,8 +25,6 @@ TRANSIENT_NETWORK_ERRORS = {
 }
 lock = asyncio.Lock()
 context = None
-maintenance = True  # Restart always requires explicit operator handover.
-operator_maintenance = True
 AUTO_LOGIN_INTERVAL = 900
 MANUAL_LOGIN_INTERVAL = 60
 IDLE_LOGIN_CLICK_SECONDS = 10
@@ -572,7 +570,7 @@ async def perform_login(page, account, password, sms_code=None, *, consent=False
 
 
 async def login_once(manual=False, fresh_page=False):
-    global maintenance, operator_maintenance, last_error, login_state, query_state
+    global last_error, login_state, query_state
     if lock.locked():
         raise HTTPException(409, "请等待当前操作结束")
     if (await sms_status()).get("waiting"):
@@ -582,9 +580,7 @@ async def login_once(manual=False, fresh_page=False):
             value = load_credentials()
             if (not manual and not value.get("enabled")) or not value.get("consent") or not value.get("password"):
                 return failed_login("configuration", "请先保存会员账号密码并确认登录授权；自动重登还需打开自动登录开关")
-            if not manual and maintenance and operator_maintenance:
-                return failed_login("maintenance", "浏览器处于人工维护模式，请完成后交还采集")
-            legacy_uncertain = value.get("needsAttention") and not value.get("loginFailureKind")
+            legacy_uncertain = value.get("needsAttention") and value.get("loginFailureKind") in (None, "", "interrupted")
             if (value.get("loginFailureKind") == "manual" and value.get("loginFailureMessage") ==
                     "仍未收到官网会员状态确认，请在浏览器检查后手动登录"):
                 value["loginFailureKind"] = "confirmation_missing"
@@ -595,15 +591,24 @@ async def login_once(manual=False, fresh_page=False):
             delay = (max(0, math.ceil(value.get("lastAttempt", 0) + MANUAL_LOGIN_INTERVAL - time.time()))
                      if manual else auto_login_delay(value))
             if delay and not (legacy_uncertain and not manual):
+                # A worker restart can leave a valid browser session. A read-only
+                # check in a new tab does not submit the password or reset its timer.
+                if (not manual and fresh_page and context is not None and context.pages
+                        and await verify_existing_login(context.pages[0])):
+                    clear_login_failure(value)
+                    store_credentials(value)
+                    last_error = ""
+                    login_state = {"status": "verified", "message": "新页面已确认官网登录有效", "verifiedAt": int(time.time())}
+                    return {"success": True, "message": login_state["message"]}
                 return failed_login("cooldown", f"登录尝试间隔不足，{delay} 秒后可重试", None if manual else delay)
             if context is None or not context.pages:
                 return failed_login("unavailable", "浏览器尚未就绪")
-            verify_only = not manual and not fresh_page and (legacy_uncertain or value.get("loginFailureKind") == "unconfirmed_after_submit")
+            verify_only = not manual and (legacy_uncertain or (
+                not fresh_page and value.get("loginFailureKind") == "unconfirmed_after_submit"))
             refresh_form = not manual and value.get("loginFailureKind") == "transient_before_submit"
             value.update(lastAttempt=time.time(), needsAttention=True, loginFailureKind="interrupted",
                          loginFailureMessage="上次登录操作未正常结束，请检查后手动登录")
             store_credentials(value)  # Crash/restart must not cause a password retry loop.
-            maintenance = True
             login_state = {"status": "logging_in", "message": "正在复核会员状态" if verify_only else "正在验证官网登录"}
             query_state = {"success": False}
             page = context.pages[0]
@@ -619,7 +624,7 @@ async def login_once(manual=False, fresh_page=False):
                     store_credentials(value)
                 except Exception:
                     message = "官网登录验证成功，本机未能保存此次登录状态"
-                maintenance, operator_maintenance, last_error = False, False, ""
+                last_error = ""
                 login_state = {"status": "verified", "message": message, "verifiedAt": int(time.time())}
                 return {"success": True, "message": login_state["message"]}
             if verify_only:
@@ -635,7 +640,6 @@ async def login_once(manual=False, fresh_page=False):
                            "reasonKind": kind, "message": last_error}
             return failed_login(kind, last_error, auto_login_delay(value) if retryable else None)
         except Exception:
-            maintenance = True
             last_error = "自动登录配置或浏览器不可用，请检查配置及远程页面"
             login_state = {"status": "failed", "message": last_error}
         return failed_login("unavailable", last_error)
@@ -649,11 +653,11 @@ def authorized(authorization: str = Header(default="")):
 
 @asynccontextmanager
 async def lifespan(app):
-    global context, lock, maintenance, operator_maintenance, last_error, login_state, query_state, pending_sms
+    global context, lock, last_error, login_state, query_state, pending_sms
     from playwright.async_api import async_playwright
     # A desktop reconnect may create a new loop and browser in the same process.
     lock = asyncio.Lock()
-    maintenance, operator_maintenance, last_error, pending_sms = True, True, "", None
+    last_error, pending_sms = "", None
     login_state = {"status": "unknown", "message": "尚未验证登录"}
     query_state = {"success": False}
     async with async_playwright() as pw:
@@ -693,7 +697,7 @@ class SmsRequest(BaseModel):
 
 @app.post("/login/sms")
 async def submit_sms(body: SmsRequest):
-    global maintenance, operator_maintenance, last_error, pending_sms, login_state
+    global last_error, pending_sms, login_state
     code = body.code.get_secret_value().strip()
     if not re.fullmatch(r"[0-9]{4,8}", code):
         raise HTTPException(400, "请输入 4–8 位数字短信验证码")
@@ -716,7 +720,6 @@ async def submit_sms(body: SmsRequest):
             raise HTTPException(429, "提交过于频繁或本页已尝试三次，请稍后在远程浏览器检查")
         challenge["attempts"] += 1
         challenge["nextAttempt"] = time.time() + 10
-        maintenance = True
         try:
             consent = load_credentials().get("consent") is True
         except Exception:
@@ -730,7 +733,7 @@ async def submit_sms(body: SmsRequest):
                     store_credentials(value)
             except Exception:
                 pass  # Actual login success must not be discarded for a config IO error.
-            maintenance, operator_maintenance, last_error = False, False, ""
+            last_error = ""
             login_state = {"status": "verified", "message": "最近一次登录验证成功；尚未启动采集", "verifiedAt": int(time.time())}
             return {"success": True, "message": "短信验证及官网登录验证成功，可回任务页继续执行；定时任务需手动启用"}
         last_error = await login_failure_reason(page)
@@ -779,9 +782,14 @@ async def reset_window():
         return {"success": True, "windows": count}
 
 
+def startup_login_pending():
+    return login_state.get("status") == "unknown" and public_credentials()["enabled"]
+
+
 @app.get("/status")
 async def status():
-    return {"available": context is not None, "maintenance": maintenance,
+    return {"available": context is not None, "maintenance": False,
+            "startupLogin": startup_login_pending(),
             "busy": lock.locked(), "lastError": last_error, "autoLogin": public_credentials(),
             "sms": await sms_status(), "login": login_state, "query": query_state}
 
@@ -792,13 +800,14 @@ class Mode(BaseModel):
 
 @app.post("/mode")
 async def mode(body: Mode):
-    global maintenance, operator_maintenance, last_error
+    global last_error
     if lock.locked():
         raise HTTPException(409, "采集中，请先停止任务并等待当前请求结束")
-    if not body.maintenance and (await sms_status()).get("waiting"):
-        raise HTTPException(409, "请先完成新设备短信验证，再交还采集")
+    if body.maintenance:
+        raise HTTPException(410, "请直接停止任务后操作浏览器")
+    if (await sms_status()).get("waiting"):
+        raise HTTPException(409, "请先完成新设备短信验证")
     async with lock:
-        maintenance = operator_maintenance = body.maintenance
         last_error = ""
     return await status()
 
@@ -845,9 +854,11 @@ async def submit(page, query):
 
 @app.post("/query")
 async def query(body: Query):
-    global maintenance, last_error, query_state
-    if maintenance:
-        return {"error": "maintenance", "message": "浏览器处于登录维护模式，请完成登录后交还自动采集"}
+    global last_error, query_state
+    if (await sms_status()).get("waiting"):
+        return {"error": "verification", "message": "请先完成短信验证"}
+    if startup_login_pending():
+        return {"error": "startup_login", "message": "浏览器已启动，正在准备自动登录"}
     if lock.locked():
         raise HTTPException(409, "浏览器正在采集")
     if body.dpt == body.arr:
@@ -881,6 +892,8 @@ async def query(body: Query):
                 message = f"官网查询请求已发出但失败（{reason}）"
                 if reason in TRANSIENT_NETWORK_ERRORS:
                     future.set_result({"error": "transient_network", "message": message})
+                elif reason in ("net::ERR_TIMED_OUT", "net::ERR_FAILED", "net::ERR_CONNECTION_TIMED_OUT"):
+                    future.set_result({"error": "network", "message": message})
                 else:
                     future.set_result({"error": "browser", "message": message + "，请检查采集端到官网的网络"})
 
@@ -920,7 +933,6 @@ async def query(body: Query):
                 result = await future
             if result.get("error"):
                 query_state = {"success": False}
-                maintenance = result["error"] != "transient_network"
                 last_error = result["message"]
                 return result
             if result["status"] != 200 or result["data"].get("success") is not True:
@@ -936,7 +948,6 @@ async def query(body: Query):
                     last_error = f"官网返回 uds 缺失（956100），{header_status}，下次查询将使用新页面"
                     await page.close()
                     return {"error": "query_page", "message": last_error}
-                maintenance = True
                 last_error = "官网返回错误，请进入远程浏览器检查登录或验证要求"
             else:
                 last_error = ""
@@ -948,9 +959,9 @@ async def query(body: Query):
             return result
         except TimeoutError:
             query_state = {"success": False}
-            maintenance = True
             if sent:
                 last_error = "官网查询请求已发出，但在时限内未完成响应，请检查服务器网络和资源占用"
+                return {"error": "network", "message": last_error}
             elif rejected:
                 last_error = "官网发出了查询，但参数与任务不匹配，已拦截；请检查航线、日期或页面参数变化"
             else:
@@ -958,13 +969,11 @@ async def query(body: Query):
             return {"error": "browser", "message": last_error}
         except asyncio.CancelledError:
             query_state = {"success": False}
-            maintenance = True
-            last_error = "查询被中断，请检查浏览器后重新交还采集"
+            last_error = "查询被中断，可从当前记录继续"
             raise
         except Exception as exc:
             query_state = {"success": False}
-            maintenance = True
-            last_error = f"浏览器操作失败（{type(exc).__name__}），请进入维护模式检查"
+            last_error = f"浏览器操作失败（{type(exc).__name__}），请检查浏览器状态"
             return {"error": "browser", "message": last_error}
         finally:
             page.remove_listener("framenavigated", navigated)

@@ -59,6 +59,7 @@ class TaskIn(BaseModel):
     restEvery: int = Field(default=10, ge=0, le=2147483647, strict=True)
     repeatCollection: bool = False
     failureRetryHours: int = Field(default=2, ge=0, le=720, strict=True)
+    failureRetryMinutes: int | None = Field(default=None, ge=0, le=43200, strict=True)
     restMinSeconds: int = Field(default=180, ge=0, le=2147483647, strict=True)
     restMaxSeconds: int = Field(default=300, ge=0, le=2147483647, strict=True)
     mfOnly: bool = True
@@ -207,7 +208,8 @@ def serialize_task(t):
             "minDelaySec": t.min_delay_sec, "maxDelaySec": t.max_delay_sec, "mfOnly": bool(t.mf_only),
             "restEvery": t.rest_every, "restMinSeconds": t.rest_min_seconds, "restMaxSeconds": t.rest_max_seconds,
             "repeatCollection": bool(t.repeat_collection),
-            "failureRetryHours": t.failure_retry_hours, "retryLogId": t.retry_log_id,
+            "failureRetryMinutes": t.retry_minutes, "failureRetryHours": (t.retry_minutes + 59) // 60,
+            "retryLogId": t.retry_log_id,
             "enabled": bool(t.enabled), "status": t.status, "lastStatus": t.last_status,
             "nextRunAt": t.next_run_at.isoformat() if t.next_run_at else None,
             "lastRunAt": t.last_run_at.isoformat() if t.last_run_at else None}
@@ -268,23 +270,26 @@ def apply_task(db, task, body):
     if task.enabled and not body.enabled:
         task.retry_log_id = None
     task.mf_only, task.enabled = int(body.mfOnly), int(body.enabled)
-    if task.id is None or "failureRetryHours" in body.model_fields_set:
-        task.failure_retry_hours = body.failureRetryHours
+    if body.failureRetryMinutes is not None:
+        task.failure_retry_minutes = body.failureRetryMinutes
+    elif task.id is None or "failureRetryHours" in body.model_fields_set:
+        task.failure_retry_minutes = body.failureRetryHours * 60
     update_run_time(db, task)
 
 
 def update_run_time(db, task):
-    if task.retry_log_id and task.failure_retry_hours:
+    if task.retry_log_id and task.retry_minutes:
         log = db.get(XiamenTaskLog, task.retry_log_id)
         if log and log.finished_at:
-            task.next_run_at = log.finished_at + timedelta(hours=task.failure_retry_hours)
+            task.next_run_at = log.finished_at + timedelta(minutes=task.retry_minutes)
             return
     task.retry_log_id = None
     task.next_run_at = scheduler.next_time(task) if task.enabled else None
 
 
 class FailureRetryIn(BaseModel):
-    hours: int = Field(ge=0, le=720, strict=True)
+    minutes: int | None = Field(default=None, ge=0, le=43200, strict=True)
+    hours: int | None = Field(default=None, ge=0, le=720, strict=True)
 
 
 @router.put("/tasks/{task_id}/failure-retry")
@@ -293,7 +298,9 @@ def configure_failure_retry(task_id: int, body: FailureRetryIn, user: User = Dep
         task = db.get(XiamenTask, task_id, with_for_update=True)
         if not task:
             raise HTTPException(404, "任务不存在")
-        task.failure_retry_hours = body.hours
+        if (body.minutes is None) == (body.hours is None):
+            raise HTTPException(422, "请指定一个重试间隔")
+        task.failure_retry_minutes = body.minutes if body.minutes is not None else body.hours * 60
         if task.retry_log_id:
             update_run_time(db, task)
         db.commit()

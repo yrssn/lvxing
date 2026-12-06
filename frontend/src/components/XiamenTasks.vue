@@ -18,7 +18,7 @@ const names = { idle: '空闲', queued: '排队中', running: '采集中', stopp
 const active = (t) => ['queued', 'running', 'stopping'].includes(t.status)
 const restDefaults = { restEvery: 10, restMinSeconds: 180, restMaxSeconds: 300 }
 const maxRestValue = 2147483647
-const fresh = () => ({ id: null, name: '', routeIds: [], windowMode: 'rolling', daysAhead: 1, daysCount: 7, fixedDateRange: [], intervalDays: 1, timeOfDay: '09:00', minDelaySec: 30, maxDelaySec: 60, ...restDefaults, repeatCollection: false, failureRetryHours: 2, mfOnly: true, enabled: false })
+const fresh = () => ({ id: null, name: '', routeIds: [], windowMode: 'rolling', daysAhead: 1, daysCount: 7, fixedDateRange: [], intervalDays: 1, timeOfDay: '09:00', minDelaySec: 30, maxDelaySec: 60, ...restDefaults, repeatCollection: false, failureRetryMinutes: 120, mfOnly: true, enabled: false })
 const form = reactive(fresh())
 const days = computed(() => form.windowMode === 'rolling' ? form.daysCount : form.fixedDateRange?.length === 2 ? Math.round((new Date(form.fixedDateRange[1]) - new Date(form.fixedDateRange[0])) / 86400000) + 1 : 0)
 function restSummary(task) {
@@ -68,12 +68,15 @@ async function load(quiet = false) {
 }
 function edit(task) {
   Object.assign(form, fresh(), task || {}, { routeIds: [...(task?.routeIds || [])], fixedDateRange: task?.fixedDateFrom ? [task.fixedDateFrom, task.fixedDateTo || task.fixedDateFrom] : [] })
+  form.failureRetryMinutes = task?.failureRetryMinutes ?? (task?.failureRetryHours ?? 2) * 60
+  delete form.failureRetryHours
   dialog.value = true
 }
 async function save() {
   if (!form.name.trim() || !form.routeIds.length) return ElMessage.warning('请填写名称并选择航线')
   if (estimate.value.count < 1 || days.value > 30) return ElMessage.warning('请选择航线及 1–30 天的日期范围')
   if (timingError.value) return ElMessage.warning(timingError.value)
+  if (!Number.isInteger(form.failureRetryMinutes)) return ElMessage.warning('请填写失败重试分钟数')
   const payload = { ...form, fixedDateFrom: form.windowMode === 'fixed' ? form.fixedDateRange?.[0] : null, fixedDateTo: form.windowMode === 'fixed' ? form.fixedDateRange?.[1] : null }
   if (form.restEvery === 0 && (!Number.isInteger(form.restMinSeconds) || !Number.isInteger(form.restMaxSeconds) || form.restMinSeconds > form.restMaxSeconds)) {
     payload.restMinSeconds = restDefaults.restMinSeconds
@@ -164,9 +167,9 @@ onUnmounted(() => clearInterval(timer))
     <el-table-column label="计划 / 间隔" width="175"><template #default="{ row }">每 {{ row.intervalDays }} 天 {{ row.timeOfDay }}<br><span class="hint">请求间隔 {{ row.minDelaySec }}–{{ row.maxDelaySec }} 秒</span><br><span class="hint">{{ restSummary(row) }}</span></template></el-table-column>
     <el-table-column label="状态" width="135">
       <template #default="{ row }">
-        <el-tag :type="active(row) ? 'warning' : row.enabled ? 'success' : 'info'">{{ active(row) ? names[row.status] : row.enabled ? '已启用' : '已停用' }}</el-tag>
+        <el-tag :type="active(row) || row.retryLogId ? 'warning' : row.enabled ? 'success' : 'info'">{{ active(row) ? names[row.status] : row.retryLogId ? '等待重试' : row.enabled ? '已启用' : '已停用' }}</el-tag>
         <div v-if="row.status === 'stopping'" class="hint">等待当前操作结束</div>
-        <div v-else-if="!active(row) && names[row.lastStatus]" class="hint">上次{{ names[row.lastStatus] }}</div>
+        <div v-else-if="!active(row) && !row.retryLogId && names[row.lastStatus]" class="hint">上次{{ names[row.lastStatus] }}</div>
       </template>
     </el-table-column>
     <el-table-column label="下次执行" width="165"><template #default="{ row }">{{ row.nextRunAt?.replace('T', ' ') || '—' }}<div v-if="row.retryLogId" class="hint">等待续跑记录 #{{ row.retryLogId }}</div></template></el-table-column>
@@ -198,8 +201,8 @@ onUnmounted(() => clearInterval(timer))
       <el-form-item label="重复采集"><el-switch v-model="form.repeatCollection" aria-label="重复采集" /><div class="hint">默认复用近 30 天同渠道、同航线、同航班日期和承运筛选的成功结果，含零优惠。开启后重新查询。</div></el-form-item>
       <el-form-item label="承运筛选"><el-checkbox v-model="form.mfOnly">仅保留每段均由厦航 MF 实际承运的优惠</el-checkbox></el-form-item>
       <el-form-item label="执行量"><el-alert :closable="false" :type="timingError ? 'warning' : 'info'" :title="timingError || `${form.routeIds.length} 条航线 × ${days} 天 = 最多 ${estimate.count} 次请求，约 ${estimate.minutes} 分钟（含休息，不含排队或冷却）`" /><div class="hint">不限制每日及单次任务的查询总数；按间隔串行执行，可随时停止。没有优惠的查询同样计入今日请求次数。</div></el-form-item>
-      <el-form-item label="失败后重试"><el-input-number v-model="form.failureRetryHours" :min="0" :max="720" :precision="0" /> 小时后
-        <div class="hint">查询页缺少 uds 时先换新页面重试一次。仍失败、网络故障或登录未确认时，按设定时间续跑一次。填 0 关闭上述重试。验证码需人工处理。</div>
+      <el-form-item label="失败后重试"><el-input-number v-model="form.failureRetryMinutes" :min="0" :max="43200" :precision="0" /> 分钟后
+        <div class="hint">自动重登后重查同一航线和日期。仍失败时按设定间隔反复重试，成功后继续。填 0 关闭延时重试。</div>
       </el-form-item>
       <el-form-item label="定时启用"><el-switch v-model="form.enabled" /><span class="hint" style="margin-left:12px">默认停用，可先“执行一次”验证后再启用定时。</span></el-form-item>
     </el-form>
@@ -223,14 +226,14 @@ onUnmounted(() => clearInterval(timer))
           <el-table-column prop="rowCount" label="优惠数" />
           <el-table-column label="来源"><template #default="{ row: d }">{{ detailSource(d) }}</template></el-table-column>
           <el-table-column label="说明" min-width="220"><template #default="{ row: d }">
-            <div v-if="d.pageRetryMessage">换页重试原因：{{ d.pageRetryMessage }}</div>
+            <div v-if="d.pageRetryMessage">已自动恢复并查询成功。{{ d.pageRetryMessage }}</div>
             {{ d.error || (d.capturedAt ? '原采集时间 ' + d.capturedAt.replace('T', ' ') : '') || (d.retryCount ? '自动重试 ' + d.retryCount + ' 次后成功' : '') }}
           </template></el-table-column>
         </el-table>
       </template></el-table-column>
       <el-table-column label="开始时间" width="165"><template #default="{ row }">{{ row.startedAt.replace('T',' ') }}</template></el-table-column>
       <el-table-column label="触发" width="100"><template #default="{ row }">{{ ({retry:'失败后重试',restart:'重新执行',manual:'手动',schedule:'定时',resume_log:'指定续跑',rerun_log:'指定重跑'})[row.trigger] || row.trigger }}</template></el-table-column>
-      <el-table-column label="状态" width="95"><template #default="{ row }">{{ active(row) && logTask?.status === 'stopping' ? names.stopping : names[row.status] || row.status }}</template></el-table-column>
+      <el-table-column label="状态" width="95"><template #default="{ row }">{{ logTask?.retryLogId === row.id ? '等待重试' : active(row) && logTask?.status === 'stopping' ? names.stopping : names[row.status] || row.status }}</template></el-table-column>
       <el-table-column label="进度" width="90"><template #default="{ row }">{{ row.completed }}/{{ row.total }}</template></el-table-column>
       <el-table-column prop="offerCount" label="优惠数" width="80" />
       <el-table-column prop="message" label="当前进度 / 原因" min-width="220" />

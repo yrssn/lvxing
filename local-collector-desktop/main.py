@@ -111,7 +111,7 @@ class Window(QMainWindow):
             modes.addWidget(mode)
         self.background.setChecked(True)
         panel.addLayout(modes)
-        tip = QLabel("连接后，到“登录与远程管理”启用本地采集、登录厦航并交还采集。需要手动处理图形验证时，请用有头模式。")
+        tip = QLabel("连接后，到“登录与远程管理”启用本地采集、设置自动登录。需要手动处理图形验证时，请用有头模式。")
         tip.setWordWrap(True)
         panel.addWidget(tip)
         buttons = QHBoxLayout()

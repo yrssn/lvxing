@@ -54,6 +54,14 @@ class XiamenTask(Base):
     rest_every = Column(Integer, nullable=False, default=10, server_default="10")
     repeat_collection = Column(Integer, nullable=False, default=0, server_default="0")
     failure_retry_hours = Column(Integer, nullable=False, default=2, server_default="2")
+    failure_retry_minutes = Column(Integer)
+
+    @property
+    def retry_minutes(self):
+        if self.failure_retry_minutes is not None:
+            return self.failure_retry_minutes
+        return self.failure_retry_hours * 60
+
     retry_log_id = Column(Integer)
     rest_min_seconds = Column(Integer, nullable=False, default=180, server_default="180")
     rest_max_seconds = Column(Integer, nullable=False, default=300, server_default="300")

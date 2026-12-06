@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { apiXiamenSaveSettings, apiXiamenBrowser, apiXiamenBrowserMode, apiXiamenRecover, apiXiamenResetWindow, apiXiamenLoginConfig, apiXiamenLoginTest, apiXiamenLoginSms } from '../api'
+import { apiXiamenSaveSettings, apiXiamenBrowser, apiXiamenRecover, apiXiamenResetWindow, apiXiamenLoginConfig, apiXiamenLoginTest, apiXiamenLoginSms } from '../api'
 import { isAdmin } from '../composables/auth'
 const props = defineProps({ state: { type: Object, default: () => ({}) }, endpoint: { type: String, default: 'server' } })
 const showHelp = ref(false)
@@ -14,7 +14,7 @@ const loginForm = reactive({ enabled: false, account: '', password: '', consent:
 const loginMessage = ref('')
 const loginResultType = ref('info')
 const smsCode = ref(''), smsMessage = ref('')
-const queryAvailable = computed(() => browser.value.query?.success && !props.state.blocked && !browser.value.maintenance && !browser.value.lastError && !browserBusy.value)
+const queryAvailable = computed(() => browser.value.query?.success && !props.state.blocked && !browser.value.lastError && !browserBusy.value)
 const loginNotice = computed(() => {
   const type = loginMessage.value ? loginResultType.value
     : ({ failed: 'warning', verified: 'success' }[browser.value.login?.status] || 'info')
@@ -87,15 +87,6 @@ async function refreshBrowser(syncForm = true) {
   } catch (e) { if (syncForm) ElMessage.error(e.message) }
   finally { refreshing = false }
 }
-async function browserMode(maintenance) {
-  browserBusy.value = true
-  try {
-    await apiXiamenBrowserMode(maintenance)
-    await refreshBrowser(); emit('saved')
-    ElMessage.success(maintenance ? '已进入登录维护模式' : '已交还自动采集，请执行一次任务验证会话')
-  } catch (e) { ElMessage.error(e.message) }
-  finally { browserBusy.value = false }
-}
 onMounted(() => {
   refreshBrowser()
   refreshTimer = setInterval(() => { if (!browserBusy.value) refreshBrowser(false) }, 5000)
@@ -119,7 +110,7 @@ async function save() {
     <el-button text type="primary" @click="showHelp = !showHelp">{{ showHelp ? '收起说明' : '操作说明' }}</el-button>
     <div v-if="isAdmin()" style="margin-bottom:20px">
       <el-button type="warning" :loading="recovering" :disabled="state.busy || browserBusy || browser.sms?.waiting" @click="recover">清除错误并恢复</el-button>
-      <p class="hint">修复问题、完成登录后，点击恢复可清除解析或网络错误的冷却，并交还浏览器采集。不会自动执行或启用定时任务；航司限流及验证冷却需等待结束。</p>
+      <p class="hint">修复问题、完成登录后，点击恢复可清除解析或网络错误的冷却。不会自动执行或启用定时任务；航司限流及验证冷却需等待结束。</p>
       <el-alert v-if="recoveryMessage" :title="recoveryMessage" type="success" :closable="false" show-icon />
     </div>
     <div v-if="state.collector === 'browser'">
@@ -133,8 +124,8 @@ async function save() {
         <el-alert v-else-if="loginNotice" :title="'最近登录操作：' + loginNotice.message" :type="loginNotice.type" :closable="false" show-icon />
         <p class="hint"><template v-if="browser.login?.verifiedAt">最近验证成功于 {{ new Date(browser.login.verifiedAt * 1000).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) }}（北京时间）。</template>任务日志记录当次执行的结果。手动登录成功后，可从暂停的记录继续。</p>
       </div>
-      <p class="hint">图形验证请进入登录维护，在{{ endpoint === 'local' ? '本机' : '远程' }}浏览器完成。</p>
-      <p v-if="isAdmin()">浏览器：{{ !browser.available ? '未连接' : browser.busy ? '正在采集' : browser.maintenance ? '登录维护中' : '已交还采集' }}</p>
+      <p class="hint">如需图形验证，请在{{ endpoint === 'local' ? '本机' : '远程' }}浏览器完成。</p>
+      <p v-if="isAdmin()">浏览器：{{ !browser.available ? '未连接' : browser.busy ? '正在处理' : browser.startupLogin ? '就绪，首次查询时自动登录' : '就绪' }}</p>
       <el-alert v-if="browser.lastError && browser.lastError !== loginNotice?.message" :title="browser.lastError" type="warning" :closable="false" />
       <div v-if="isAdmin() && browser.sms?.waiting" style="margin:20px 0">
         <el-alert title="等待新设备短信验证：验证码已由厦航发送到绑定手机，请在下方填写" type="warning" :closable="false" show-icon />
@@ -148,18 +139,14 @@ async function save() {
       </div>
       <el-alert v-if="smsMessage" :title="smsMessage" type="info" :closable="false" />
       <div v-if="isAdmin()" style="margin:16px 0">
-        <el-button :disabled="state.busy || browserBusy" @click="browserMode(true)">进入登录维护</el-button>
-        <el-button type="primary" :disabled="state.busy || browserBusy || browser.sms?.waiting || !browser.available" @click="browserMode(false)">完成登录，交还采集</el-button>
         <el-button @click="refreshBrowser">刷新浏览器状态</el-button>
         <el-button :disabled="state.busy || browserBusy || !browser.available" @click="resetWindow">重置浏览器窗口</el-button>
       </div>
-      <p v-if="endpoint === 'server'" class="hint">远程浏览器连接方式见 docs/server-browser.md。手动维护完成后交还采集，再续跑已暂停的任务。</p>
-      <p v-else class="hint">在本机专用浏览器完成验证后交还采集，再续跑已暂停的任务。</p>
       <el-collapse v-if="isAdmin()" style="margin-top:24px"><el-collapse-item title="会员账号设置" name="account">
       <el-form label-position="top" @submit.prevent="saveLogin()">
         <h3>会员账号设置</h3>
-        <p class="hint">开启后，采集中登录失效会自动重登。临时故障最多再试一次，两次自动登录至少间隔 15 分钟。若密码可能已提交，只复核登录状态。</p>
-        <el-form-item label="采集掉线后自动重登"><el-switch v-model="loginForm.enabled" :disabled="browserBusy" /></el-form-item>
+        <p class="hint">保存授权后，首次查询和登录失效时自动登录。两次自动登录至少间隔 15 分钟。</p>
+        <el-form-item label="启动和掉线时自动登录"><el-switch v-model="loginForm.enabled" :disabled="browserBusy" /></el-form-item>
         <el-form-item label="白鹭卡号 / 证件号码 / 手机号">
           <el-input v-model="loginForm.account" autocomplete="off" :placeholder="browser.autoLogin?.configured ? `已保存 ${browser.autoLogin.accountHint}；留空保留` : '填写会员登录账号'" />
         </el-form-item>
