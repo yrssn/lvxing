@@ -54,6 +54,27 @@ def task_scope(task, today=None):
             "restEvery": task.rest_every, "restMinSeconds": task.rest_min_seconds, "restMaxSeconds": task.rest_max_seconds}
 
 
+def scope_json(config):
+    # app_setting is MySQL TEXT. Completed rows belong in the log's JSON detail.
+    return json.dumps({k: v for k, v in config.items() if k != "resumed"}, separators=(",", ":"))
+
+
+def completed_items(db, items, keys, mf_only):
+    ids = {item["queryId"] for item in items if item.get("queryId")}
+    if not ids:
+        return {}
+    sources = xiamenair.query_sources(xiamenair.miniapp.selected())
+    snapshots = db.query(XiamenQuery).filter(
+        XiamenQuery.id.in_(ids), XiamenQuery.source.in_(sources), XiamenQuery.mf_only == int(mf_only))
+    valid = {q.id: (q.dpt, q.arr, str(q.flight_date)) for q in snapshots}
+    completed = {}
+    for item in items:
+        key = (item.get("dpt"), item.get("arr"), item.get("flightDate"))
+        if key in keys and valid.get(item.get("queryId")) == key:
+            completed.setdefault(key, item)
+    return completed
+
+
 def selected_execution(db, task, log, action):
     if log.status in ACTIVE:
         raise xiamenair.CollectionStopped("此记录仍在执行，请先停止并等待结束", "busy")
@@ -76,14 +97,8 @@ def selected_execution(db, task, log, action):
         raise xiamenair.CollectionStopped("此记录的航班日期已过期，没有可执行的查询", "configuration")
     resumed = []
     if action == 'resume':
-        sources = xiamenair.query_sources(xiamenair.miniapp.selected())
-        seen = set()
-        for item in (log.detail or []) + scope.get('resumed', []):
-            key = (item.get('dpt'), item.get('arr'), item.get('flightDate'))
-            snapshot = db.get(XiamenQuery, item['queryId']) if item.get('queryId') else None
-            if (key in keys and key not in seen and snapshot and snapshot.source in sources and bool(snapshot.mf_only) == scope['mfOnly']
-                    and (snapshot.dpt, snapshot.arr, str(snapshot.flight_date)) == key):
-                resumed.append(copy.deepcopy(item)); seen.add(key)
+        items = (log.detail or []) + scope.get("resumed", [])  # Older snapshots also held rows.
+        resumed = list(completed_items(db, items, keys, scope["mfOnly"]).values())
     return dict(scope, resumed=resumed, sourceLogId=log.id, legacy=legacy,
                 total=len(keys), remaining=len(keys) - len(resumed))
 
@@ -128,8 +143,33 @@ def enqueue(task_id, trigger="manual", controlled=False, execution=None):
     def forget(finished):
         if _jobs.get(task_id) is finished:
             _jobs.pop(task_id, None)
+        if not finished.cancelled() and (error := finished.exception()):
+            print(f"[xiamenair] 任务 #{task_id} 异常退出: {type(error).__name__}")
     job.add_done_callback(forget)
     return True
+
+
+def recover_abandoned(db, task_id=None):
+    """Run on the single scheduler event loop, never in a request thread."""
+    active = db.query(XiamenTask).filter(XiamenTask.status.in_(ACTIVE))
+    if task_id is not None:
+        active = active.filter_by(id=task_id)
+    now = xiamenair.now_cn()
+    for task in active.with_for_update().all():
+        job = _jobs.get(task.id)
+        if job and not job.done():
+            continue
+        if task.stop_requested or task.status == "stopping":
+            status, message = "cancelled", "已停止，已完成的数据保留"
+            if task.enabled and (not task.next_run_at or task.next_run_at <= now):
+                task.next_run_at = next_time(task, now)
+        else:
+            status, message = "interrupted", "执行意外中断，已保留进度，请检查后续跑"
+            task.enabled, task.next_run_at = 0, None
+        task.status, task.stop_requested, task.last_status = "idle", 0, status
+        db.query(XiamenTaskLog).filter(
+            XiamenTaskLog.task_id == task.id, XiamenTaskLog.status.in_(ACTIVE)
+        ).update({"status": status, "message": message, "finished_at": now})
 
 
 @asynccontextmanager
@@ -152,6 +192,8 @@ async def control_task(task_id):
             except TimeoutError:
                 raise xiamenair.CollectionStopped("已请求停止，当前请求尚未结束，请稍后重试", "busy") from None
         with SessionLocal() as db:
+            recover_abandoned(db, task_id)
+            db.commit()
             task = db.get(XiamenTask, task_id)
             if task and task.status in ACTIVE:
                 raise xiamenair.CollectionStopped("任务仍在停止中，请稍后重试", "busy")
@@ -221,19 +263,6 @@ async def run_task(task_id, trigger, execution=None):
     status, message, detail = "success", "", []
     failure_kind = None
     completed = offer_count = total = 0
-    # 日志在进入队列时建立，排队任务也能查看状态。
-    with SessionLocal() as db:
-        task = db.get(XiamenTask, task_id)
-        if not task:
-            return
-        log = XiamenTaskLog(task_id=task_id, trigger_type=trigger, status="queued",
-                           message="已排队，等待其他厦航任务完成", started_at=xiamenair.now_cn())
-        db.add(log)
-        db.commit()
-        log_id = log.id
-        initial_scope = execution if execution is not None else task_scope(task)
-        db.add(AppSetting(setting_key=scope_key(log_id), setting_value=json.dumps(initial_scope)))
-        db.commit()
 
     def progress(text):
         with SessionLocal() as db:
@@ -242,6 +271,24 @@ async def run_task(task_id, trigger, execution=None):
             db.commit()
 
     try:
+        # Create the log and its scope atomically, including progress inherited while queued.
+        with SessionLocal() as db:
+            task = db.get(XiamenTask, task_id)
+            if not task:
+                return
+            initial_scope = execution if execution is not None else task_scope(task)
+            total = len(initial_scope["routes"]) * len(initial_scope["dates"])
+            detail = [dict(item, resumed=True) for item in initial_scope.get("resumed", [])]
+            completed = len(detail)
+            offer_count = sum(item.get("rowCount", 0) for item in detail)
+            log = XiamenTaskLog(task_id=task_id, trigger_type=trigger, status="queued",
+                                total=total, completed=completed, offer_count=offer_count, detail=detail,
+                                message="已排队，等待其他厦航任务完成", started_at=xiamenair.now_cn())
+            db.add(log)
+            db.flush()
+            db.add(AppSetting(setting_key=scope_key(log.id), setting_value=scope_json(initial_scope)))
+            db.commit()
+            log_id = log.id
         while _execution_lock.locked():
             if stop_requested(task_id):
                 raise xiamenair.CollectionStopped("已取消排队，未发送请求", "cancelled")
@@ -250,7 +297,9 @@ async def run_task(task_id, trigger, execution=None):
             if stop_requested(task_id):
                 raise xiamenair.CollectionStopped("已取消排队，未发送请求", "cancelled")
             with SessionLocal() as db:
-                task = db.get(XiamenTask, task_id)
+                task = db.get(XiamenTask, task_id, with_for_update=True)
+                if not task or task.stop_requested:
+                    raise xiamenair.CollectionStopped("已取消排队，未发送请求", "cancelled")
                 task.status = "running"
                 task.last_run_at = xiamenair.now_cn()
                 # Resume only the latest incomplete run with exactly the same route/date scope.
@@ -260,29 +309,25 @@ async def run_task(task_id, trigger, execution=None):
                 mf_only, lo, hi = config['mfOnly'], config['minDelaySec'], config['maxDelaySec']
                 rest = xiamenair.RequestRest(config['restEvery'], config['restMinSeconds'], config['restMaxSeconds'])
                 saved_scope = db.query(AppSetting).filter_by(setting_key=scope_key(log_id)).one()
-                saved_scope.setting_value = json.dumps(dict(config, dates=[str(d) for d in dates]))
+                saved_scope.setting_value = scope_json(dict(config, dates=[str(d) for d in dates]))
                 previous = db.query(XiamenTaskLog).filter(
                     XiamenTaskLog.task_id == task_id, XiamenTaskLog.id < log_id
                 ).order_by(XiamenTaskLog.id.desc()).first()
                 resumed = {}
                 scope = {(r["dpt"], r["arr"], str(d)) for d in dates for r in routes}
                 if execution is not None:
-                    resumed = {(old['dpt'], old['arr'], old['flightDate']): old for old in execution['resumed']}
+                    resumed = {(old['dpt'], old['arr'], old['flightDate']): old for old in detail}
                 if (execution is None and trigger != "restart" and previous and previous.started_at.date() == xiamenair.now_cn().date()
                         and previous.total == len(scope)
                         and previous.status in ("blocked", "interrupted", "cancelled", "failed")):
-                    sources = xiamenair.query_sources(xiamenair.miniapp.selected())
-                    for old in previous.detail or []:
-                        key = (old.get("dpt"), old.get("arr"), old.get("flightDate"))
-                        if key in scope and "queryId" in old:
-                            from models import XiamenQuery
-                            snapshot = db.get(XiamenQuery, old["queryId"])
-                            if (snapshot and snapshot.source in sources and snapshot.mf_only == task.mf_only
-                                    and (snapshot.dpt, snapshot.arr, str(snapshot.flight_date)) == key):
-                                resumed[key] = old
+                    resumed = completed_items(db, previous.detail or [], scope, mf_only)
+                detail = [dict(item, resumed=True) for key, item in resumed.items() if key in scope]
+                completed = len(detail)
+                offer_count = sum(item.get("rowCount", 0) for item in detail)
                 total = len(routes) * len(dates)
                 log = db.get(XiamenTaskLog, log_id)
                 log.status, log.total = "running", total
+                log.completed, log.offer_count, log.detail = completed, offer_count, list(detail)
                 db.commit()
                 # expire_on_commit=False，复制执行配置后关闭连接。
             if not dates:
@@ -293,21 +338,13 @@ async def run_task(task_id, trigger, execution=None):
                     db.commit()
             for flight_date in dates:
                 for route in routes:
+                    if (route["dpt"], route["arr"], str(flight_date)) in resumed:
+                        continue
                     await asyncio.sleep(0)  # Cache-only stretches must still allow stop requests.
                     if stop_requested(task_id):
                         raise xiamenair.CollectionStopped("已停止；已完成的数据保留", "cancelled")
                     prefix = f"{completed + 1}/{total} {route['dpt']}→{route['arr']} {flight_date}："
                     item = {"dpt": route["dpt"], "arr": route["arr"], "flightDate": str(flight_date)}
-                    prior = resumed.get((route["dpt"], route["arr"], str(flight_date)))
-                    if prior:
-                        completed += 1
-                        offer_count += prior.get("rowCount", 0)
-                        detail.append(dict(prior, resumed=True))
-                        with SessionLocal() as db:
-                            log = db.get(XiamenTaskLog, log_id)
-                            log.completed, log.offer_count, log.detail = completed, offer_count, list(detail)
-                            db.commit()
-                        continue
                     try:
                         item_message = await collect_task_item(
                             item, flight_date, mf_only, task_id, lo, hi, rest, config['repeatCollection'],
@@ -349,14 +386,21 @@ async def run_task(task_id, trigger, execution=None):
         status, message = "failed", "内部处理失败，任务已停止（" + type(e).__name__ + "）"
     finally:
         with SessionLocal() as db:
-            log = db.get(XiamenTaskLog, log_id)
+            task = db.get(XiamenTask, task_id, with_for_update=True)
+            log = db.get(XiamenTaskLog, log_id) if log_id else None
+            if task and log_id is None:
+                log = XiamenTaskLog(task_id=task_id, trigger_type=trigger, total=total,
+                                    started_at=xiamenair.now_cn())
+                db.add(log)
+            if task and task.stop_requested and status in ("blocked", "failed"):
+                status, message = "cancelled", "已停止，已完成的数据保留"
+                failure_kind = "cancelled"
             if log:
                 log.status, log.message, log.detail = status, message, list(detail)
                 log.completed, log.offer_count = completed, offer_count
                 log.finished_at = xiamenair.now_cn()
-            task = db.get(XiamenTask, task_id, with_for_update=True)
             if task:
-                retry = (failure_kind in ("login_retry", "network", "failed") and task.failure_retry_hours
+                retry = (log_id and failure_kind in ("login_retry", "network", "failed") and task.failure_retry_hours
                          and not task.stop_requested and trigger != "retry")
                 if retry:
                     task.retry_log_id = log_id
@@ -377,6 +421,8 @@ async def loop():
     while True:
         try:
             with SessionLocal() as db:
+                recover_abandoned(db)
+                db.commit()
                 ids = [row[0] for row in db.query(XiamenTask.id).filter(
                     (XiamenTask.enabled == 1) | XiamenTask.retry_log_id.isnot(None), XiamenTask.status == "idle",
                     XiamenTask.next_run_at <= xiamenair.now_cn()).order_by(XiamenTask.next_run_at).all()]
@@ -391,8 +437,7 @@ def start():
     global _loop_task
     from core.db import SessionLocal
     with SessionLocal() as db:
-        db.query(XiamenTask).filter(XiamenTask.status.in_(ACTIVE)).update(
-            {"status": "idle", "enabled": 0, "next_run_at": None, "stop_requested": 0, "last_status": "interrupted"})
+        recover_abandoned(db)
         db.query(XiamenTaskLog).filter(XiamenTaskLog.status.in_(ACTIVE)).update(
             {"status": "interrupted", "message": "服务重启中断，请检查已采集记录后手动启用任务", "finished_at": xiamenair.now_cn()})
         db.commit()

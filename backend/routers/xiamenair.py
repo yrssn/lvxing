@@ -340,18 +340,29 @@ async def run_task(task_id: int, user: User = Depends(auth.get_current_user)):
 
 
 @router.post("/tasks/{task_id}/stop")
-def stop_task(task_id: int, user: User = Depends(auth.get_current_user)):
+async def stop_task(task_id: int, user: User = Depends(auth.get_current_user)):
     with SessionLocal() as db:
         t = db.get(XiamenTask, task_id, with_for_update=True)
         if not t:
             raise HTTPException(404, "任务不存在")
+        message = "本次任务已结束"
         if t.status in scheduler.ACTIVE:
+            queued = t.status == "queued"
             t.stop_requested, t.status = 1, "stopping"
+            db.flush()
+            scheduler.recover_abandoned(db, task_id)
+            if t.status == "idle":
+                message = "已停止，已保留完成的数据"
+            elif queued:
+                message = "正在取消排队，本次不会发送查询"
+            else:
+                message = "正在停止，当前操作结束后将保留已完成的数据"
         if t.retry_log_id:
             t.retry_log_id = None
             t.next_run_at = scheduler.next_time(t) if t.enabled else None
+            message = "已取消本次自动重试"
         db.commit()
-        return {"success": True, "message": "停止请求已提交，当前在途请求完成后不再发送新请求"}
+        return {"success": True, "message": message}
 
 
 class ToggleIn(BaseModel):

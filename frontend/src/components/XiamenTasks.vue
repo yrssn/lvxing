@@ -12,7 +12,8 @@ const emit = defineEmits(['refresh'])
 const tasks = ref([]), loading = ref(false), saving = ref(false), dialog = ref(false)
 const logs = ref([]), logTask = ref(null), drawer = ref(false)
 const logPage = ref(1), logTotal = ref(0)
-const operating = ref(false)
+const currentAction = ref('')
+const operating = computed(() => !!currentAction.value)
 const names = { idle: '空闲', queued: '排队中', running: '采集中', stopping: '正在停止', success: '完成', blocked: '已暂停', cancelled: '已停止', interrupted: '已中断', failed: '失败' }
 const active = (t) => ['queued', 'running', 'stopping'].includes(t.status)
 const restDefaults = { restEvery: 10, restMinSeconds: 180, restMaxSeconds: 300 }
@@ -89,7 +90,7 @@ async function save() {
 }
 async function action(task, kind) {
   if (operating.value) return
-  operating.value = true
+  currentAction.value = kind
   try {
     if (kind === 'delete') {
       await ElMessageBox.confirm('删除此厦航任务？运行中的任务会先停止。已经采集的报价和日志会保留。', '删除任务', { type: 'warning' })
@@ -106,21 +107,21 @@ async function action(task, kind) {
     await load(); emit('refresh')
     if (drawer.value && logTask.value) await showLogs(logTask.value)
   } catch (e) { if (e !== 'cancel' && e !== 'close') ElMessage.error(e.message || '操作失败') }
-  finally { operating.value = false }
+  finally { currentAction.value = '' }
 }
 async function deleteLog(row) {
   if (operating.value) return
-  operating.value = true
+  currentAction.value = 'deleteLog'
   try {
     await ElMessageBox.confirm('删除这条执行日志？优惠数据保留；删除最近一次日志会影响断点续跑。', '删除日志', { type: 'warning' })
     const result = await apiXiamenTaskLogDelete(logTask.value.id, row.id)
     ElMessage.success(result.message); await showLogs(logTask.value)
   } catch (e) { if (e !== 'cancel' && e !== 'close') ElMessage.error(e.message || '删除失败') }
-  finally { operating.value = false }
+  finally { currentAction.value = '' }
 }
 async function executeLog(row, kind) {
   if (operating.value) return
-  operating.value = true
+  currentAction.value = 'executeLog'
   try {
     const taskId = logTask.value.id
     const { data } = await apiXiamenLogPreview(taskId, row.id, kind)
@@ -132,7 +133,7 @@ async function executeLog(row, kind) {
     ElMessage.success(result.message)
     await load(); await showLogs(logTask.value); emit('refresh')
   } catch (e) { if (e !== 'cancel' && e !== 'close') ElMessage.error(e.message || '执行失败') }
-  finally { operating.value = false }
+  finally { currentAction.value = '' }
 }
 async function showLogs(task) {
   if (!drawer.value || logTask.value?.id !== task.id) logPage.value = 1
@@ -161,7 +162,13 @@ onUnmounted(() => clearInterval(timer))
     <el-table-column label="航线" min-width="160" show-overflow-tooltip><template #default="{ row }">{{ row.routes.map(r => `${r.dpt}→${r.arr}`).join('、') }}</template></el-table-column>
     <el-table-column label="航班日期" min-width="175"><template #default="{ row }">{{ row.windowMode === 'rolling' ? `从 ${row.daysAhead} 天后起，连续 ${row.daysCount} 天` : `${row.fixedDateFrom} 至 ${row.fixedDateTo}` }}</template></el-table-column>
     <el-table-column label="计划 / 间隔" width="175"><template #default="{ row }">每 {{ row.intervalDays }} 天 {{ row.timeOfDay }}<br><span class="hint">请求间隔 {{ row.minDelaySec }}–{{ row.maxDelaySec }} 秒</span><br><span class="hint">{{ restSummary(row) }}</span></template></el-table-column>
-    <el-table-column label="状态" width="105"><template #default="{ row }"><el-tag :type="active(row) ? 'warning' : row.enabled ? 'success' : 'info'">{{ active(row) ? names[row.status] : row.enabled ? '已启用' : '已停用' }}</el-tag><div class="hint">{{ names[row.lastStatus] || '' }}</div></template></el-table-column>
+    <el-table-column label="状态" width="135">
+      <template #default="{ row }">
+        <el-tag :type="active(row) ? 'warning' : row.enabled ? 'success' : 'info'">{{ active(row) ? names[row.status] : row.enabled ? '已启用' : '已停用' }}</el-tag>
+        <div v-if="row.status === 'stopping'" class="hint">等待当前操作结束</div>
+        <div v-else-if="!active(row) && names[row.lastStatus]" class="hint">上次{{ names[row.lastStatus] }}</div>
+      </template>
+    </el-table-column>
     <el-table-column label="下次执行" width="165"><template #default="{ row }">{{ row.nextRunAt?.replace('T', ' ') || '—' }}<div v-if="row.retryLogId" class="hint">等待续跑记录 #{{ row.retryLogId }}</div></template></el-table-column>
     <el-table-column label="操作" width="300" fixed="right"><template #default="{ row }">
       <el-button v-if="active(row)" link type="danger" :disabled="row.status === 'stopping'" @click="action(row, 'stop')">停止本次</el-button>
@@ -202,8 +209,8 @@ onUnmounted(() => clearInterval(timer))
     <div v-if="logTask" class="toolbar">
       <div>
         <el-button type="success" :disabled="operating || active(logTask)" @click="action(logTask, 'run')">自动续跑最近记录</el-button>
-        <el-button type="warning" :loading="operating" @click="action(logTask, 'restart')">重新执行当前任务</el-button>
-        <el-button v-if="active(logTask)" :disabled="operating" @click="action(logTask, 'stop')">停止任务</el-button>
+        <el-button type="warning" :disabled="operating" :loading="currentAction === 'restart'" @click="action(logTask, 'restart')">重新执行当前任务</el-button>
+        <el-button v-if="active(logTask)" :loading="currentAction === 'stop'" :disabled="operating || logTask.status === 'stopping'" @click="action(logTask, 'stop')">停止任务</el-button>
         <el-button type="danger" plain :disabled="operating" @click="action(logTask, 'delete')">删除任务</el-button>
       </div>
     </div>
@@ -220,7 +227,7 @@ onUnmounted(() => clearInterval(timer))
       </template></el-table-column>
       <el-table-column label="开始时间" width="165"><template #default="{ row }">{{ row.startedAt.replace('T',' ') }}</template></el-table-column>
       <el-table-column label="触发" width="100"><template #default="{ row }">{{ ({retry:'失败后重试',restart:'重新执行',manual:'手动',schedule:'定时',resume_log:'指定续跑',rerun_log:'指定重跑'})[row.trigger] || row.trigger }}</template></el-table-column>
-      <el-table-column label="状态" width="95"><template #default="{ row }">{{ names[row.status] || row.status }}</template></el-table-column>
+      <el-table-column label="状态" width="95"><template #default="{ row }">{{ active(row) && logTask?.status === 'stopping' ? names.stopping : names[row.status] || row.status }}</template></el-table-column>
       <el-table-column label="进度" width="90"><template #default="{ row }">{{ row.completed }}/{{ row.total }}</template></el-table-column>
       <el-table-column prop="offerCount" label="优惠数" width="80" />
       <el-table-column prop="message" label="当前进度 / 原因" min-width="220" />
@@ -229,7 +236,7 @@ onUnmounted(() => clearInterval(timer))
           <el-button link type="success" :disabled="operating || active(logTask) || row.completed >= row.total" @click="executeLog(row, 'resume')">从此记录继续</el-button>
           <el-button link type="warning" :disabled="operating || active(logTask)" @click="executeLog(row, 'restart')">重新执行此记录</el-button>
         </template>
-        <el-button v-else link type="warning" :disabled="operating || row.status === 'stopping'" @click="action(logTask, 'stop')">停止本次</el-button>
+        <el-button v-else link type="warning" :disabled="operating || logTask?.status === 'stopping'" @click="action(logTask, 'stop')">停止本次</el-button>
         <el-button link type="danger" :disabled="operating || active(row) || (logTask && active(logTask))" @click="deleteLog(row)">删除记录</el-button>
       </template></el-table-column>
     </el-table>

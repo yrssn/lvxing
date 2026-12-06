@@ -201,6 +201,56 @@ class GateTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DatabaseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_large_resume_keeps_inherited_rows_out_of_text_settings(self):
+        routes = [{"id": i + 1, "dpt": "SHA", "arr": "AA" + chr(65 + i)} for i in range(24)]
+        tid = self.task(routes=routes, days_count=30)
+        with self.sessions() as s:
+            task = s.get(XiamenTask, tid)
+            config = scheduler.task_scope(task)
+            items = [dict(dpt=r["dpt"], arr=r["arr"], flightDate=day, rowCount=1, cached=False)
+                     for day in config["dates"] for r in routes][:697]
+            for i, item in enumerate(items):
+                item["queryId"] = i + 1
+            config["resumed"] = items
+        self.assertGreater(len(json.dumps(config).encode()), 65535)
+        stop = service.CollectionStopped("已停止", "cancelled")
+        with patch.object(service, "collect", AsyncMock(side_effect=stop)) as collect:
+            await scheduler.run_task(tid, "resume_log", config)
+        collect.assert_awaited_once()
+        with self.sessions() as s:
+            log = s.query(XiamenTaskLog).one()
+            snapshot = s.query(scheduler.AppSetting).filter_by(setting_key=scheduler.scope_key(log.id)).one()
+            self.assertNotIn("resumed", json.loads(snapshot.setting_value))
+            self.assertLess(len(snapshot.setting_value.encode()), 65536)
+            self.assertEqual((log.completed, log.offer_count, log.total), (697, 697, 720))
+            self.assertEqual(sum(bool(d.get("resumed")) for d in log.detail), 697)
+            self.assertEqual(s.get(XiamenTask, tid).status, "idle")
+
+    async def test_snapshot_failure_releases_queued_task(self):
+        tid = self.task()
+        with patch.object(scheduler, "scope_json", side_effect=ValueError("bad scope")):
+            await scheduler.run_task(tid, "manual")
+        with self.sessions() as s:
+            self.assertEqual(s.get(XiamenTask, tid).status, "idle")
+            self.assertEqual(s.query(XiamenTaskLog).one().status, "failed")
+
+    async def test_orphan_stop_recovers_progress_and_leaves_live_job_alone(self):
+        next_run = service.now_cn() + timedelta(days=1)
+        stale = self.task(status="stopping", stop_requested=1, enabled=1, next_run_at=next_run)
+        live = self.task(status="stopping", stop_requested=1)
+        with self.sessions() as s, patch.dict(scheduler._jobs, {live: asyncio.current_task()}):
+            s.add(XiamenTaskLog(task_id=stale, trigger_type="manual", status="running",
+                                completed=1, total=2, detail=[{"queryId": 1}]))
+            s.commit()
+            scheduler.recover_abandoned(s)
+            s.commit()
+            task = s.get(XiamenTask, stale)
+            self.assertEqual((task.status, task.last_status, task.stop_requested), ("idle", "cancelled", 0))
+            self.assertEqual((task.enabled, task.next_run_at), (1, next_run))
+            self.assertEqual(s.get(XiamenTask, live).status, "stopping")
+            log = s.query(XiamenTaskLog).one()
+            self.assertEqual((log.status, log.completed, log.detail), ("cancelled", 1, [{"queryId": 1}]))
+
     async def test_hourly_retry_reopens_login_and_resumes_original_dates(self):
         tid = self.task(days_count=2, failure_retry_hours=3)
         clock = Clock()
@@ -863,14 +913,29 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(service,'collect',fake):await scheduler.run_task(tid,'schedule')
         fake.assert_not_awaited()
         with self.sessions() as s:self.assertEqual(s.get(XiamenTask,tid).enabled,0)
+    async def test_stop_clears_abandoned_queue_immediately(self):
+        tid = self.task()
+        with self.sessions() as db:
+            db.add(XiamenTaskLog(task_id=tid, trigger_type="resume_log", status="queued", total=0, completed=0))
+            db.commit()
+        result = self.client.post(f"/api/xiamenair/tasks/{tid}/stop").json()
+        self.assertIn("已停止", result["message"])
+        with self.sessions() as db:
+            self.assertEqual(db.get(XiamenTask, tid).status, "idle")
+            self.assertEqual(db.query(XiamenTaskLog).one().status, "cancelled")
+
     async def test_queued_cancel_does_not_wait_for_running_task(self):
-        tid=self.task()
-        lock=asyncio.Lock();await lock.acquire()
-        with patch.object(scheduler,'_execution_lock',lock):
-            job=asyncio.create_task(scheduler.run_task(tid,'manual'))
+        tid = self.task(status="idle")
+        lock = asyncio.Lock()
+        await lock.acquire()
+        with patch.object(scheduler, "_execution_lock", lock), patch.object(service, "collect", AsyncMock()) as collect:
+            self.assertTrue(scheduler.enqueue(tid))
+            job = scheduler._jobs[tid]
             await asyncio.sleep(0)
-            self.client.post(f'/api/xiamenair/tasks/{tid}/stop')
-            await asyncio.wait_for(job,3)
+            result = await api.stop_task(tid, User(id=1, is_admin=1))
+            self.assertIn("取消排队", result["message"])
+            await asyncio.wait_for(job, 3)
+            collect.assert_not_awaited()
         lock.release()
         with self.sessions() as s:self.assertEqual(s.query(XiamenTaskLog).one().status,'cancelled')
 
