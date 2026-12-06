@@ -32,7 +32,8 @@ async def shopping(origin, destination, flight_date):
     from services.xiamenair.collector import CollectionStopped
     result = await call("/query", {"dpt": origin, "arr": destination, "flightDate": str(flight_date)})
     if result.get("error"):
-        kind = {"authentication": "session", "transient_network": "transient_network"}.get(result["error"], "browser")
+        kind = {"authentication": "session", "transient_network": "transient_network",
+                "query_page": "query_page"}.get(result["error"], "browser")
         raise CollectionStopped(result.get("message", "浏览器需要人工检查"), kind)
     return httpx.Response(result["status"], json=result["data"],
                           headers={"retry-after": result.get("retryAfter", "")})

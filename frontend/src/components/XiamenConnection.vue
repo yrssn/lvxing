@@ -15,6 +15,13 @@ const loginMessage = ref('')
 const loginResultType = ref('info')
 const smsCode = ref(''), smsMessage = ref('')
 const queryAvailable = computed(() => browser.value.query?.success && !props.state.blocked && !browser.value.maintenance && !browser.value.lastError && !browserBusy.value)
+const loginNotice = computed(() => {
+  const type = loginMessage.value ? loginResultType.value
+    : ({ failed: 'warning', verified: 'success' }[browser.value.login?.status] || 'info')
+  const message = loginMessage.value || browser.value.login?.message
+  if (!message || (type === 'success' && browser.value.lastError)) return null
+  return { type, message }
+})
 let refreshTimer, refreshing = false
 async function submitSms() {
   if (!/^[0-9]{4,8}$/.test(smsCode.value.trim())) return ElMessage.warning('请输入 4–8 位数字短信验证码')
@@ -123,12 +130,12 @@ async function save() {
         <el-button @click="refreshBrowser(false)">刷新登录状态</el-button>
         <p v-if="state.busy" class="hint">登录将暂停正在执行及排队的厦航任务，保留进度，等待当前请求结束后操作浏览器。登录完成后自行恢复任务。</p>
         <el-alert v-if="queryAvailable" title="最近一次官网查询成功，可继续采集" type="success" :closable="false" show-icon />
-        <el-alert v-else-if="loginMessage || browser.login?.message" :title="'最近登录操作：' + (loginMessage || browser.login.message)" :type="loginMessage ? loginResultType : browser.login?.status === 'failed' ? 'warning' : browser.login?.status === 'verified' ? 'success' : 'info'" :closable="false" show-icon />
+        <el-alert v-else-if="loginNotice" :title="'最近登录操作：' + loginNotice.message" :type="loginNotice.type" :closable="false" show-icon />
         <p class="hint"><template v-if="browser.login?.verifiedAt">最近验证成功于 {{ new Date(browser.login.verifiedAt * 1000).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) }}（北京时间）。</template>任务日志记录当次执行的结果。手动登录成功后，可从暂停的记录继续。</p>
       </div>
       <p class="hint">图形验证请进入登录维护，在{{ endpoint === 'local' ? '本机' : '远程' }}浏览器完成。</p>
       <p v-if="isAdmin()">浏览器：{{ !browser.available ? '未连接' : browser.busy ? '正在采集' : browser.maintenance ? '登录维护中' : '已交还采集' }}</p>
-      <el-alert v-if="browser.lastError && browser.lastError !== (loginMessage || browser.login?.message)" :title="browser.lastError" type="warning" :closable="false" />
+      <el-alert v-if="browser.lastError && browser.lastError !== loginNotice?.message" :title="browser.lastError" type="warning" :closable="false" />
       <div v-if="isAdmin() && browser.sms?.waiting" style="margin:20px 0">
         <el-alert title="等待新设备短信验证：验证码已由厦航发送到绑定手机，请在下方填写" type="warning" :closable="false" show-icon />
         <el-form label-position="top" @submit.prevent="submitSms">

@@ -925,6 +925,17 @@ async def query(body: Query):
                 return result
             if result["status"] != 200 or result["data"].get("success") is not True:
                 query_state = {"success": False}
+                data = result["data"]
+                # Only the isolated missing-page-credential response can be retried.
+                # Leave challenges, rate limits and unfamiliar failures for inspection.
+                if (result["status"] == 200 and str(data.get("code")) == "956100"
+                        and str(data.get("tip")).strip().lower() == "uds-empty"
+                        and not result.get("retryAfter")):
+                    has_uds = bool(sent_request.headers.get("uds", "").strip())
+                    header_status = "浏览器请求头中有 uds" if has_uds else "浏览器请求头中未见 uds"
+                    last_error = f"官网返回 uds 缺失（956100），{header_status}，下次查询将使用新页面"
+                    await page.close()
+                    return {"error": "query_page", "message": last_error}
                 maintenance = True
                 last_error = "官网返回错误，请进入远程浏览器检查登录或验证要求"
             else:

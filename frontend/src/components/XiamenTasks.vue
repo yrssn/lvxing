@@ -199,7 +199,7 @@ onUnmounted(() => clearInterval(timer))
       <el-form-item label="承运筛选"><el-checkbox v-model="form.mfOnly">仅保留每段均由厦航 MF 实际承运的优惠</el-checkbox></el-form-item>
       <el-form-item label="执行量"><el-alert :closable="false" :type="timingError ? 'warning' : 'info'" :title="timingError || `${form.routeIds.length} 条航线 × ${days} 天 = 最多 ${estimate.count} 次请求，约 ${estimate.minutes} 分钟（含休息，不含排队或冷却）`" /><div class="hint">不限制每日及单次任务的查询总数；按间隔串行执行，可随时停止。没有优惠的查询同样计入今日请求次数。</div></el-form-item>
       <el-form-item label="失败后重试"><el-input-number v-model="form.failureRetryHours" :min="0" :max="720" :precision="0" /> 小时后
-        <div class="hint">网络故障或登录未确认时，按原记录自动续跑一次。填 0 可关闭。验证码需人工处理。</div>
+        <div class="hint">查询页缺少 uds 时先换新页面重试一次。仍失败、网络故障或登录未确认时，按设定时间续跑一次。填 0 关闭上述重试。验证码需人工处理。</div>
       </el-form-item>
       <el-form-item label="定时启用"><el-switch v-model="form.enabled" /><span class="hint" style="margin-left:12px">默认停用，可先“执行一次”验证后再启用定时。</span></el-form-item>
     </el-form>
@@ -222,7 +222,10 @@ onUnmounted(() => clearInterval(timer))
           <el-table-column prop="flightDate" label="日期" />
           <el-table-column prop="rowCount" label="优惠数" />
           <el-table-column label="来源"><template #default="{ row: d }">{{ detailSource(d) }}</template></el-table-column>
-          <el-table-column label="说明" min-width="220"><template #default="{ row: d }">{{ d.error || (d.capturedAt ? '原采集时间 ' + d.capturedAt.replace('T', ' ') : '') || (d.retryCount ? '自动重试 ' + d.retryCount + ' 次后成功' : '') }}</template></el-table-column>
+          <el-table-column label="说明" min-width="220"><template #default="{ row: d }">
+            <div v-if="d.pageRetryMessage">换页重试原因：{{ d.pageRetryMessage }}</div>
+            {{ d.error || (d.capturedAt ? '原采集时间 ' + d.capturedAt.replace('T', ' ') : '') || (d.retryCount ? '自动重试 ' + d.retryCount + ' 次后成功' : '') }}
+          </template></el-table-column>
         </el-table>
       </template></el-table-column>
       <el-table-column label="开始时间" width="165"><template #default="{ row }">{{ row.startedAt.replace('T',' ') }}</template></el-table-column>

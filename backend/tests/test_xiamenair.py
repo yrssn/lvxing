@@ -251,6 +251,59 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             log = s.query(XiamenTaskLog).one()
             self.assertEqual((log.status, log.completed, log.detail), ("cancelled", 1, [{"queryId": 1}]))
 
+    async def test_missing_page_credential_retries_same_query_without_login(self):
+        tid = self.task(days_count=1, failure_retry_hours=2)
+        clock = Clock()
+        gate = service.RequestGate(clock=lambda: clock.now, sleep=clock.sleep, uniform=lambda a, b: a)
+        transport = AsyncMock(side_effect=[
+            {"error": "query_page", "message": "缺少 uds"},
+            {"status": 200, "data": {"success": True, "code": 0, "result": {"odInfos": []}}},
+        ])
+        start = clock.now
+        with patch.object(service, "gate", gate), patch.object(service.browser_client, "enabled", return_value=True), \
+             patch.object(service.browser_client, "call", transport):
+            await scheduler.run_task(tid, "manual")
+        self.assertEqual(transport.await_count, 2)
+        self.assertEqual(transport.await_args_list[0], transport.await_args_list[1])
+        self.assertEqual(transport.await_args.args[0], "/query")
+        self.assertGreaterEqual(clock.now - start, 30 + 90)
+        self.assertEqual(gate.state()["count"], 2)
+        self.assertFalse(gate.state().get("blocked"))
+        with self.sessions() as db:
+            log = db.query(XiamenTaskLog).one()
+            self.assertEqual((log.status, log.completed), ("success", 1))
+            self.assertEqual(log.detail[0]["pageRetryMessage"], "缺少 uds")
+            self.assertEqual(db.query(XiamenQuery).count(), 1)
+
+    async def test_repeated_page_failure_respects_retry_settings_and_preserves_progress(self):
+        for hours in (0, 2):
+            tid = self.task(days_count=2, failure_retry_hours=hours, repeat_collection=1)
+            clock = Clock()
+            gate = service.RequestGate(clock=lambda: clock.now, sleep=clock.sleep, uniform=lambda a, b: a)
+            missing = {"error": "query_page", "message": "缺少 uds"}
+            success = {"status": 200, "data": {"success": True, "code": 0, "result": {"odInfos": []}}}
+            transport = AsyncMock(side_effect=[success, missing, missing, success])
+            with patch.object(service, "gate", gate), patch.object(service.browser_client, "enabled", return_value=True), \
+                 patch.object(service.browser_client, "call", transport):
+                await scheduler.run_task(tid, "manual")
+                self.assertEqual(transport.await_count, 3 if hours else 2)
+                with self.sessions() as db:
+                    log = db.query(XiamenTaskLog).filter_by(task_id=tid).one()
+                    task = db.get(XiamenTask, tid)
+                    self.assertEqual((log.status, log.completed), ("blocked", 1))
+                    self.assertEqual(task.retry_log_id, log.id if hours else None)
+                    if not hours:
+                        continue
+                    self.assertEqual(task.next_run_at, log.finished_at + timedelta(hours=hours))
+                with patch.object(service, "now_cn", return_value=task.next_run_at):
+                    self.assertTrue(scheduler.enqueue(tid, "schedule"))
+                    await scheduler._jobs[tid]
+                self.assertEqual(transport.await_count, 4)
+                self.assertEqual(transport.await_args_list[-1], transport.await_args_list[1])
+                with self.sessions() as db:
+                    resumed = db.query(XiamenTaskLog).filter_by(task_id=tid, trigger_type="retry").one()
+                    self.assertEqual((resumed.status, resumed.completed), ("success", 2))
+
     async def test_hourly_retry_reopens_login_and_resumes_original_dates(self):
         tid = self.task(days_count=2, failure_retry_hours=3)
         clock = Clock()

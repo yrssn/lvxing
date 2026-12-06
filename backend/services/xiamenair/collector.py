@@ -189,7 +189,7 @@ class RequestGate:
                 self.fail(state, kind, message, response.headers.get("retry-after"))
                 raise CollectionStopped(message, kind)
         except CollectionStopped as exc:
-            if exc.kind == "transient_network" and pause:
+            if exc.kind in ("transient_network", "query_page") and pause:
                 state["nextAllowed"] = max(state["nextAllowed"], self.clock() + pause)
                 self.save(state)
             raise
