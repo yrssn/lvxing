@@ -57,7 +57,6 @@ class DesktopSessionTests(unittest.IsolatedAsyncioTestCase):
         stack.enter_context(patch.object(client, "_browser_path", return_value="sample-browser"))
 
     async def test_connect_poll_and_cancel_releases_browser_and_resets_session(self):
-        worker.maintenance = False
         worker.pending_sms = {"id": "stale"}
         worker.query_state = {"success": True}
         events = []
@@ -76,7 +75,8 @@ class DesktopSessionTests(unittest.IsolatedAsyncioTestCase):
         self.browser.close.assert_awaited_once()
         self.assertIsNone(worker.context)
         payload = json.loads(self.requests[-1].content)
-        self.assertTrue(payload["data"]["maintenance"])
+        self.assertFalse(payload["data"]["maintenance"])
+        self.assertFalse(payload["data"]["startupLogin"])
         self.assertFalse(payload["data"]["query"]["success"])
         self.assertEqual(client.saved_server(self.data), "https://example.test")
 
