@@ -147,7 +147,20 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(worker.query_state['success'])
             self.assertEqual(worker.login_state, old_login)
             self.assertEqual(worker.last_error, '')
-            payload['success'] = False
+            payload.update(success=False, code=956100, tip="uds-empty")
+            fixture.request.headers = {"uds": "private-test-value"}
+            result = await worker.query(fixture.query)
+            self.assertEqual(result["error"], "query_page")
+            self.assertIn("请求头中有 uds", result["message"])
+            self.assertNotIn("private-test-value", str(result))
+            self.assertFalse(worker.maintenance)
+            self.assertFalse(worker.query_state["success"])
+            page.close.assert_awaited_once()
+            self.assertEqual(worker.login_state, old_login)
+            fixture.request.headers = {}
+            result = await worker.query(fixture.query)
+            self.assertIn("请求头中未见 uds", result["message"])
+            payload["tip"] = "uds-empty captcha"
             await worker.query(fixture.query)
             self.assertFalse(worker.query_state['success'])
             self.assertTrue(worker.maintenance)
