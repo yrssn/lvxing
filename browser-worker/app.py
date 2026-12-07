@@ -28,7 +28,7 @@ context = None
 AUTO_LOGIN_INTERVAL = 900
 MANUAL_LOGIN_INTERVAL = 60
 IDLE_LOGIN_CLICK_SECONDS = 10
-RETRYABLE_LOGIN_FAILURES = {"transient_before_submit", "unconfirmed_after_submit"}
+RETRYABLE_LOGIN_FAILURES = {"transient_before_submit", "unconfirmed_after_submit", "form_missing"}
 last_error = ""
 login_state = {"status": "unknown", "message": "尚未验证登录"}
 query_state = {"success": False}
@@ -385,7 +385,10 @@ async def find_member_page(page, verified):
                 await page.locator(ACCOUNT_SELECTOR).wait_for(timeout=4000)
                 return page
         await asyncio.sleep(0.35)
-    raise LoginFormError("transient_before_submit", "未加载出官网会员登录表单，本次未提交")
+    issue = await visible_login_issue(page)
+    if issue and issue[0] != "expired":
+        raise LoginFormError(*issue)
+    raise LoginFormError("form_missing", "未加载出官网会员登录表单，本次未提交")
 
 
 @asynccontextmanager
@@ -935,7 +938,8 @@ async def query(body: Query):
                 query_state = {"success": False}
                 last_error = result["message"]
                 return result
-            if result["status"] != 200 or result["data"].get("success") is not True:
+            if (result["status"] != 200 or result["data"].get("success") is not True
+                    or result["data"].get("code") != 0):
                 query_state = {"success": False}
                 data = result["data"]
                 # Only the isolated missing-page-credential response can be retried.

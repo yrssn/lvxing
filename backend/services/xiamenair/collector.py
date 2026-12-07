@@ -338,11 +338,15 @@ async def collect(origin, destination, flight_date, mf_only=True, task_id=None,
                 login = await browser_client.call("/login", options)
             except Exception:
                 login = {"success": False, "reasonKind": "unavailable", "message": "自动登录服务暂时不可用"}
-            if not login.get("success"):
+            # A valid session can redirect past the login form without emitting
+            # the member API response. Only a matching shopping result advances the task.
+            probe = task_id is not None and not login.get("success") and login.get("reasonKind") in (
+                "form_missing", "unconfirmed_after_submit", "confirmation_missing")
+            if not login.get("success") and not probe:
                 message = login.get("message", "自动登录未成功，请进入连接设置检查")
                 delay, reason = login.get("retryAfter"), login.get("reasonKind")
                 if (login.get("retryable") is True and type(delay) is int and 0 < delay <= 900
-                        and reason in ("transient_before_submit", "unconfirmed_after_submit", "cooldown")):
+                        and reason in ("transient_before_submit", "form_missing", "unconfirmed_after_submit", "cooldown")):
                     gate.fail(gate.state(), "session", message, login_endpoint=endpoint)
                     if task_id is not None:
                         raise LoginRetry(message, delay, reason) from None
@@ -356,12 +360,17 @@ async def collect(origin, destination, flight_date, mf_only=True, task_id=None,
             state.pop("loginRetryEndpoint", None)
             state.update(blocked=False, reason="", errorKind="")
             gate.save(state)
-            recovery_message = str(exc) if exc.kind == "query_page" else "自动登录后已重新查询"
+            if probe:
+                recovery_message = "未收到会员确认，已在新页面查到当前航线结果"
+                action = "未确认登录，正在新页面试查当前航线和日期"
+            else:
+                recovery_message = str(exc) if exc.kind == "query_page" else "自动登录后已重新查询"
+                action = "登录成功，正在重查当前航线和日期"
             if progress:
-                progress("登录成功，正在重新查询当前航线和日期")
+                progress(action)
             # The retry still passes the shared interval, count and stop checks.
             try:
-                after_login = (lambda text: progress("登录成功，重查当前航线。" + text)) if progress else None
+                after_login = (lambda text: progress(action + "。" + text)) if progress else None
                 data = await gate.send(operation, min_delay, max_delay, stopped, after_login, rest)
             except CollectionStopped as retry_error:
                 if retry_error.kind == "query_page" or (
@@ -370,7 +379,8 @@ async def collect(origin, destination, flight_date, mf_only=True, task_id=None,
                         state = gate.state()
                         state.update(blocked=False, reason="", errorKind="")
                         gate.save(state)
-                    raise CollectionStopped(f"会员登录已验证成功，但查询仍失败。{retry_error}", "query_retry") from None
+                    outcome = "未收到会员确认，新页面试查也未成功" if probe else "会员登录已验证成功，但查询仍失败"
+                    raise CollectionStopped(f"{outcome}。{retry_error}", "query_retry") from None
                 if retry_error.kind == "session":
                     gate.fail(gate.state(), "session", str(retry_error))
                 raise

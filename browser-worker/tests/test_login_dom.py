@@ -66,6 +66,14 @@ class LoginDomTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.ctx.pages, [self.page])
             self.assertEqual(await self.page.evaluate("window.attempts"),1)
 
+    async def test_no_form_and_no_member_response_is_inconclusive(self):
+        self.form = "<p>您好</p><a>我的订单</a><a>注销</a>"
+        with patch.object(worker, "context", self.ctx), patch.object(worker, "login_state", {"status": "logging_in"}):
+            self.assertFalse(await worker.perform_login(self.page, "local", "test", consent=True, fresh_page=True))
+            self.assertEqual((await worker.classify_login_failure(self.page))[0], "form_missing")
+            self.assertEqual(self.ctx.pages, [self.page])
+            self.assertEqual(self.member_calls, 0)
+
     async def test_challenge_in_another_tab_blocks_refresh_and_probe(self):
         await self.page.goto(worker.LOGIN_URL)
         popup = await self.ctx.new_page()

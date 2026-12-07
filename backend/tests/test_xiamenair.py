@@ -342,12 +342,35 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                     resumed = db.query(XiamenTaskLog).filter_by(task_id=tid, trigger_type="retry").one()
                     self.assertEqual((resumed.status, resumed.completed), ("success", 3))
 
+    async def test_uncertain_login_probes_real_query_before_waiting(self):
+        for reason in ("form_missing", "unconfirmed_after_submit", "confirmation_missing"):
+            with self.subTest(reason=reason):
+                tid = self.task(days_count=1, repeat_collection=1)
+                clock = Clock()
+                gate = service.RequestGate(clock=lambda: clock.now, sleep=clock.sleep, uniform=lambda a, b: a)
+                gate.fail(gate.state(), "session", "上次未确认", login_endpoint="server")
+                transport = AsyncMock(side_effect=[
+                    {"success": False, "reasonKind": reason, "retryable": True, "retryAfter": 900},
+                    {"status": 200, "data": {"success": True, "code": 0, "result": {"odInfos": []}}},
+                ])
+                with patch.object(service, "gate", gate), patch.object(service.browser_client, "enabled", return_value=True), \
+                     patch.object(service.browser_client, "call", transport):
+                    await scheduler.run_task(tid, "retry")
+                self.assertEqual([call.args[0] for call in transport.await_args_list], ["/login", "/query"])
+                self.assertFalse(gate.state()["blocked"])
+                with self.sessions() as db:
+                    log = db.query(XiamenTaskLog).filter_by(task_id=tid).one()
+                    self.assertEqual((log.status, log.completed), ("success", 1))
+                    self.assertIn("新页面", log.detail[0]["pageRetryMessage"])
+                    self.assertIsNone(db.get(XiamenTask, tid).retry_log_id)
+
     async def test_hourly_retry_reopens_login_and_resumes_original_dates(self):
         tid = self.task(days_count=2, failure_retry_hours=3)
         clock = Clock()
         gate = service.RequestGate(clock=lambda: clock.now, sleep=clock.sleep, uniform=lambda a, b: a)
         success = httpx.Response(200, json={"success": True, "code": 0, "result": {"odInfos": []}})
-        shopping = AsyncMock(side_effect=[success, httpx.Response(401, json={"code": 1001}), success])
+        expired = httpx.Response(401, json={"code": 1001})
+        shopping = AsyncMock(side_effect=[success, expired, expired, expired, success])
         login = AsyncMock(side_effect=[{"reasonKind": "confirmation_missing", "message": "未确认会员状态"},
                                        {"success": True}])
         start = service.now_cn().replace(hour=23, minute=30)
@@ -361,14 +384,15 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                 due = task.next_run_at
                 self.assertEqual(due, old.finished_at + timedelta(hours=3), old.message)
                 self.assertEqual((task.retry_log_id, task.enabled, old.completed), (old.id, 0, 1))
+                self.assertIn("新页面试查也未成功", old.message)
             self.assertFalse(scheduler.enqueue(tid, "schedule"))
             now.return_value = due
             self.assertTrue(scheduler.enqueue(tid, "schedule"))
             self.assertFalse(scheduler.enqueue(tid, "schedule"))
             await scheduler._jobs[tid]
             login.assert_awaited_with("/login", {"manual": False, "freshPage": True})
-            self.assertEqual(shopping.await_count, 3)
-            self.assertEqual(shopping.await_args_list[1], shopping.await_args_list[2])
+            self.assertEqual(shopping.await_count, 5)
+            self.assertTrue(all(call == shopping.await_args_list[1] for call in shopping.await_args_list[2:]))
             with self.sessions() as session:
                 result = session.query(XiamenTaskLog).filter_by(trigger_type="retry").one()
                 self.assertEqual((result.status, result.completed), ("success", 2))
@@ -519,7 +543,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             await clock.sleep(seconds)
         gate.sleep = sleep
         login = AsyncMock(return_value={"success": False, "retryable": True, "retryAfter": 900,
-                                        "reasonKind": "unconfirmed_after_submit", "message": "待复核"})
+                                        "reasonKind": "transient_before_submit", "message": "登录页连接中断"})
         shopping = AsyncMock(return_value=httpx.Response(401, json={"code": 1001}))
         with patch.object(service, "gate", gate), patch("services.xiamenair.browser_client.enabled", return_value=True), \
              patch("services.xiamenair.browser_client.shopping", shopping), patch("services.xiamenair.browser_client.call", login):

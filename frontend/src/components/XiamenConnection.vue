@@ -82,7 +82,7 @@ async function refreshBrowser(syncForm = true) {
     const data = (await apiXiamenBrowser()).data
     if (data.sms?.challengeId !== browser.value.sms?.challengeId) smsCode.value = ''
     browser.value = data
-    if (loginResultType.value === 'success' && data.login?.status && data.login.status !== 'verified') loginMessage.value = ''
+    if (!browserBusy.value && data.login?.status) loginMessage.value = ''
     if (syncForm) loginForm.enabled = !!browser.value.autoLogin?.enabled
   } catch (e) { if (syncForm) ElMessage.error(e.message) }
   finally { refreshing = false }

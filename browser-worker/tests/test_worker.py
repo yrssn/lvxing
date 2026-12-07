@@ -135,7 +135,7 @@ class BrowserQueryTests(unittest.IsolatedAsyncioTestCase):
         async def register(pattern, guard):
             guards[:] = [guard]
         ctx.route = register
-        payload = {"success": True, "result": {"odInfos": []}}
+        payload = {"success": True, "code": 0, "result": {"odInfos": []}}
         async def submit(page, query):
             await guards[0](SimpleNamespace(request=fixture.request, continue_=AsyncMock(), abort=AsyncMock()))
             listeners['response'](SimpleNamespace(request=fixture.request, status=200, headers={}, json=AsyncMock(return_value=payload)))
