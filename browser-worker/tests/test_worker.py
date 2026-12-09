@@ -54,6 +54,18 @@ class WorkerTests(unittest.TestCase):
 
 
 class BrowserQueryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_timeout_opening_query_tab_releases_browser_for_retry(self):
+        lock = asyncio.Lock()
+        ctx = SimpleNamespace(pages=[], new_page=asyncio.Event().wait)
+        deadline = asyncio.timeout(0.01)
+        with patch.object(worker, "context", ctx), patch.object(worker, "lock", lock), \
+             patch.object(worker, "startup_login_pending", return_value=False), \
+             patch.object(worker, "sms_status", AsyncMock(return_value={})), \
+             patch.object(worker.asyncio, "timeout", return_value=deadline):
+            result = await worker.query(worker.Query(dpt="SHA", arr="MEL", flightDate="2026-12-10"))
+        self.assertEqual(result["error"], "network")
+        self.assertFalse(lock.locked())
+
     async def test_restore_windows_normalizes_before_positioning_and_deduplicates_tabs(self):
         sessions = [SimpleNamespace(send=AsyncMock(side_effect=[{"windowId": 7}, {}, {}]), detach=AsyncMock()),
                     SimpleNamespace(send=AsyncMock(return_value={"windowId": 7}), detach=AsyncMock())]

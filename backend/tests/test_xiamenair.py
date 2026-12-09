@@ -201,6 +201,37 @@ class GateTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DatabaseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_early_retry_during_network_cooldown_then_busy_worker_then_success(self):
+        tid = self.task(days_count=1, failure_retry_minutes=10)
+        clock = Clock()
+        gate = service.RequestGate(clock=lambda: clock.now, sleep=clock.sleep, uniform=lambda a, b: a)
+        gate.fail(gate.state(), "network", "上次采集请求失败")
+        busy = httpx.Response(409, request=httpx.Request("POST", "http://worker/query"))
+        transport = AsyncMock(side_effect=[
+            httpx.HTTPStatusError("busy", request=busy.request, response=busy),
+            {"status": 200, "data": {"code": 0, "success": True, "result": {"odInfos": []}}},
+        ])
+        with patch.object(service, "gate", gate), patch.object(service.browser_client, "enabled", return_value=True), \
+             patch.object(service.browser_client, "call", transport):
+            await scheduler.run_task(tid, "retry")
+            transport.assert_not_awaited()
+            for seconds in (900, 600):
+                with self.sessions() as db:
+                    task = db.get(XiamenTask, tid)
+                    log = db.get(XiamenTaskLog, task.retry_log_id)
+                    self.assertEqual(task.next_run_at, log.finished_at + timedelta(seconds=seconds))
+                    if seconds == 600:
+                        self.assertIn("HTTP 409", log.message)
+                    due = task.next_run_at
+                clock.now += seconds
+                with patch.object(service, "now_cn", return_value=due):
+                    self.assertTrue(scheduler.enqueue(tid, "schedule"))
+                    await scheduler._jobs[tid]
+            self.assertEqual(transport.await_count, 2)
+            self.assertEqual(*transport.await_args_list)
+            with self.sessions() as db:
+                self.assertEqual(db.get(XiamenTask, tid).last_status, "success")
+
     async def test_first_query_after_browser_restart_logs_in_and_counts_only_airline_requests(self):
         tid = self.task(days_count=2)
         clock = Clock()

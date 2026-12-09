@@ -27,9 +27,10 @@ def now_cn():
 
 
 class CollectionStopped(Exception):
-    def __init__(self, message, kind="stopped"):
+    def __init__(self, message, kind="stopped", retry_after=0):
         super().__init__(message)
         self.kind = kind
+        self.retry_after = retry_after
 
 
 class LoginRetry(CollectionStopped):
@@ -142,8 +143,11 @@ class RequestGate:
     def check(self, state):
         if state.get("blocked"):
             raise CollectionStopped(state.get("reason", "请更新厦航会话"), "session")
-        if state.get("cooldownUntil", 0) > self.clock():
-            raise CollectionStopped(state.get("reason", "厦航采集冷却中"), "cooldown")
+        remaining = state.get("cooldownUntil", 0) - self.clock()
+        if remaining > 0:
+            previous = state.get("errorKind")
+            kind = previous if previous in ("network", "upstream") else "cooldown"
+            raise CollectionStopped(state.get("reason", "厦航采集冷却中"), kind, remaining)
 
     async def wait(self, until, stopped=None, progress=None):
         if progress:
@@ -187,7 +191,7 @@ class RequestGate:
             if error:
                 kind, message = error
                 self.fail(state, kind, message, response.headers.get("retry-after"))
-                raise CollectionStopped(message, kind)
+                raise CollectionStopped(message, kind, max(0, state.get("cooldownUntil", 0) - self.clock()))
         except CollectionStopped as exc:
             if exc.kind == "startup_login":
                 # The worker has not opened a shopping page yet.
@@ -201,7 +205,7 @@ class RequestGate:
         except httpx.HTTPError as exc:
             message = f"厦航网络请求失败（{type(exc).__name__}），已停止；15 分钟冷却后再检查"
             self.fail(state, "network", message)
-            raise CollectionStopped(message, "network") from None
+            raise CollectionStopped(message, "network", state["cooldownUntil"] - self.clock()) from None
         state["nextAllowed"] = self.clock() + max(self.uniform(lo, hi), pause)
         state["reason"] = ""
         self.save(state)

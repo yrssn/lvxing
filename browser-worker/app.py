@@ -858,6 +858,19 @@ async def submit(page, query):
 @app.post("/query")
 async def query(body: Query):
     global last_error, query_state
+    # Include preparing and releasing tabs in the budget. Both transports
+    # (110s local, 115s server) must receive the result before they time out.
+    try:
+        async with asyncio.timeout(105):
+            return await run_query(body)
+    except TimeoutError:
+        query_state = {"success": False}
+        last_error = "浏览器处理本次查询超过 105 秒，请求已结束"
+        return {"error": "network", "message": last_error}
+
+
+async def run_query(body: Query):
+    global last_error, query_state
     if (await sms_status()).get("waiting"):
         return {"error": "verification", "message": "请先完成短信验证"}
     if startup_login_pending():
@@ -929,8 +942,8 @@ async def query(body: Query):
         page.on("framenavigated", navigated)
         context.on("response", received)
         context.on("requestfailed", failed)
-        await context.route(pattern, guard)
         try:
+            await context.route(pattern, guard)
             async with asyncio.timeout(100):
                 await submit(page, body)
                 result = await future
@@ -983,8 +996,8 @@ async def query(body: Query):
             page.remove_listener("framenavigated", navigated)
             context.remove_listener("response", received)
             context.remove_listener("requestfailed", failed)
-            await context.unroute(pattern, guard)
             for job in list(readers):
                 job.cancel()
+            await asyncio.wait_for(context.unroute(pattern, guard), timeout=3)
             if readers:
                 await asyncio.gather(*readers, return_exceptions=True)

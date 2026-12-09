@@ -1,6 +1,8 @@
 """Private browser-worker transport. Credentials never reach the frontend."""
 import os
+import time
 import httpx
+from fastapi import HTTPException
 
 
 def enabled():
@@ -29,8 +31,20 @@ async def call(path, body=None):
 
 
 async def shopping(origin, destination, flight_date):
-    from services.xiamenair.collector import CollectionStopped
-    result = await call("/query", {"dpt": origin, "arr": destination, "flightDate": str(flight_date)})
+    from services.xiamenair.collector import CollectionStopped, retry_after_seconds
+    try:
+        result = await call("/query", {"dpt": origin, "arr": destination, "flightDate": str(flight_date)})
+    except (httpx.HTTPStatusError, HTTPException) as exc:
+        if isinstance(exc, httpx.HTTPStatusError):
+            status, headers = exc.response.status_code, exc.response.headers
+        else:
+            status, headers = exc.status_code, exc.headers or {}
+        message = f"浏览器采集服务返回 HTTP {status}"
+        if status == 409:
+            message += "，浏览器正在处理其他操作"
+        if status in (408, 409, 429) or 500 <= status < 600:
+            raise CollectionStopped(message, "network", retry_after_seconds(headers.get("retry-after"), time.time())) from None
+        raise CollectionStopped(message + "，请检查采集服务配置", "configuration") from None
     if result.get("error"):
         kind = {"authentication": "session", "transient_network": "transient_network", "network": "network",
                 "startup_login": "startup_login", "query_page": "query_page"}.get(result["error"], "browser")

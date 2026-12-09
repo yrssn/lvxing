@@ -264,6 +264,7 @@ async def run_task(task_id, trigger, execution=None):
     log_id = None
     status, message, detail = "success", "", []
     failure_kind = None
+    retry_after = 0
     completed = offer_count = total = 0
 
     def progress(text):
@@ -369,6 +370,7 @@ async def run_task(task_id, trigger, execution=None):
     except xiamenair.CollectionStopped as e:
         status = "cancelled" if e.kind == "cancelled" else "blocked"
         failure_kind = e.kind
+        retry_after = e.retry_after
         message = str(e)
     except asyncio.CancelledError:
         status, message = "interrupted", "服务停止，任务已暂停；已完成的数据保留，请检查后重新启用"
@@ -398,11 +400,11 @@ async def run_task(task_id, trigger, execution=None):
                 log.completed, log.offer_count = completed, offer_count
                 log.finished_at = xiamenair.now_cn()
             if task:
-                retry = (log_id and failure_kind in ("login_retry", "network", "failed", "query_retry") and task.retry_minutes
+                retry = (log_id and failure_kind in ("login_retry", "network", "upstream", "failed", "query_retry") and task.retry_minutes
                          and not task.stop_requested)
                 if retry:
                     task.retry_log_id = log_id
-                    task.next_run_at = log.finished_at + timedelta(minutes=task.retry_minutes)
+                    task.next_run_at = log.finished_at + timedelta(seconds=max(task.retry_minutes * 60, retry_after))
                     log.message = f"{message}。将在 {task.next_run_at:%Y-%m-%d %H:%M} 从此记录自动续跑"
                 elif failure_kind in ("session", "risk", "schema", "configuration", "browser", "login_retry"):
                     task.enabled = 0
